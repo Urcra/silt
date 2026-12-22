@@ -10,6 +10,7 @@
     "lint": "oxlint --deny-warnings --ignore-pattern src/wasm",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
+    "demo": "sh scripts/build-wasm.sh && vite build --config vite.demo.config.ts",
     "preview": "vite preview",
     "test": "sh scripts/build-wasm.sh && vitest run",
     "e2e": "playwright test",

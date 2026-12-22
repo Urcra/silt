@@ -150,6 +150,7 @@ Each one has a test that fails while it's out of date, and the failure says how 
 Built rather than kept:
 - `web/src/wasm/` comes from `pnpm -C web wasm`.
 - `web/dist/` comes from `pnpm -C web build`. When it's missing, `silt-web`'s build script runs that build itself, as `cargo install` needs; `SILT_SKIP_WEB_BUILD=1` builds without the UI.
+- `web/demo-dist/` comes from `pnpm -C web demo`, for the landing page.
 - `target/site/` comes from `cargo run -p silt-site`, with the changelog's page from `CHANGELOG.md` and `changes/`, and the ADRs' index from each record's header.
 - The plugins shipped with Silt (`plugins/`, for `wasm32-wasip2`) are built by `silt-shipped`'s build script, in its own target folder, and embedded in `silt`; `SILT_SKIP_PLUGIN_BUILD=1` builds Silt without them.
 
@@ -224,7 +225,11 @@ SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=real --n
 `web/e2e/real-fixture.sh` takes a copy of the store from `silt-bench real-store <dir>`, which generates it first when it isn't cached. Each line printed says what was measured against this machine's limit, and the run writes them all to `target/web-real.json`. The gate runs them with `web.hosted.*` and `web.machines.*` after the timed specs; in CI only `main`'s runs do, as pull requests and the merge queue's batches set `SILT_GATE_SKIP_REPORTED=1` rather than wait on what can't fail them.
 
 ## The docs
-`cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.
+`cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. Each `##` section of `docs/landing.md` is a section of the landing page; `crates/silt-site/src/landing.rs` says which get a figure. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.
+
+The landing page also has Silt to try, when `pnpm -C web demo` has built it into `web/demo-dist` first; without it, the page leaves its place out. It's the web UI from `web/src/`, unchanged, on a stand-in for the daemon that runs in the page (`web/demo/`):
+- `world.ts` has its made-up threads, projects and workspaces, and `turns.ts` what its agents do when answered or prompted. Both are typed by `api.generated.ts`, so a change to the API that the demo doesn't follow fails `tsc`.
+- `daemon.ts` answers the API's paths. A path it lacks says so where the UI shows it; built with `--mode development`, it names each in the console.
 
 ## Rust style
 - `thiserror` in libraries, `exn` in binaries;

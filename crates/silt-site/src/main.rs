@@ -1,5 +1,6 @@
 //! `silt-site [docs] [out]`: builds the docs site, by default from `docs`
-//! into `target/site`.
+//! into `target/site`. The landing page frames the demo when `pnpm -C web demo`
+//! has built it into `web/demo-dist`, beside `docs`.
 //!
 //! `silt-site changelog`, from the repository's root: prints the changelog's
 //! `[Unreleased]` section with the entries under `changes/` folded in (ADR
@@ -40,7 +41,12 @@ fn main() -> Result<(), Exn<Failed>> {
     }
     let docs = args.next().map_or_else(|| PathBuf::from("docs"), PathBuf::from);
     let out = args.next().map_or_else(|| PathBuf::from("target/site"), PathBuf::from);
-    let written = silt_site::build(&docs, &out).or_raise(|| BuildFailed).or_raise(|| Failed)?;
+    let demo = docs.join("../web/demo-dist");
+    let demo = demo.join("index.html").is_file().then_some(demo);
+    if demo.is_none() {
+        eprintln!("no demo in web/demo-dist, so the landing page leaves it out; `pnpm -C web demo` builds it");
+    }
+    let written = silt_site::build(&docs, &out, demo.as_deref()).or_raise(|| BuildFailed).or_raise(|| Failed)?;
     println!("wrote {} pages to {}", written.len(), out.display());
     Ok(())
 }

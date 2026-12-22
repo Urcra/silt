@@ -28,8 +28,6 @@ The design boards draw some things the daemon and server can't tell yet. [ADR 00
 
 ## The site's placeholders
 
-The site's landing page and docs ([ADR 0033](adr/0033-landing-page-and-site.md)) follow their boards, but some of their words are placeholders until the docs for people and agents are written. Each placeholder is marked `<!-- placeholder -->` in the page or its template.
+The site's docs ([ADR 0033](adr/0033-landing-page-and-site.md)) follow their board, but some of its pages are placeholders. The landing page has none: its words are `docs/landing.md`'s.
 
 - **Pages the Docs board lists:** its Install, Quickstart, Fork and merge, Review and search and Phone pages are the guide's index (install and first steps), [forks and merge requests](guide/forks-and-merge-requests.md), [history and search](guide/history-and-search.md) and [the hosted app and phones](guide/hosted-app-and-phones.md), which the sidebar's groups in `crates/silt-site/src/lib.rs` list.
-- **The landing page's own sections** in `crates/silt-site/src/lib.rs` (`landing_document`): How it works (its four steps), Works with (the agents' names), Agents from the browser (its list and the sample card), Self-host (its list and terminal), Where it is (what works today, next and later, which should follow `ROADMAP.md`), and the closing call to action. Moving their words into `docs/landing.md`, beside the features, removes them from the template.
-- **The install command** in the landing page's hero, which waits for a released install path.

@@ -5,11 +5,13 @@
 pub mod adr;
 pub mod changelog;
 pub mod check;
+pub mod landing;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use landing::Landing;
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
 
 /// The sidebar's groups, each with its pages in order, by their path under `docs/`.
@@ -140,6 +142,8 @@ pub enum SiteError {
     UnknownCommand { page: String, command: String },
     #[error("{page} cites an ADR; pages for people using Silt say what it does, without citing decision records")]
     CitesAnAdr { page: String },
+    #[error("the landing page draws a figure for #{figure}, which no section of {LANDING} has")]
+    NoSection { figure: &'static str },
     #[error(transparent)]
     Changelog(#[from] changelog::ChangelogError),
     #[error(transparent)]
@@ -343,7 +347,7 @@ const FONTS: &str = "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\"
 /// Copies a code block's text from its button, folds the pages away on a
 /// phone, and marks the section being read in "On this page".
 const SCRIPT: &str = "<script>document.addEventListener('click',function(e){var b=e.target.closest('.copy');if(!b)return;\
-var c=b.closest('.codeblock,.pill').querySelector('code'),l=b.querySelector('span');navigator.clipboard&&navigator.clipboard.writeText(c.innerText).then(function(){\
+var c=b.closest('.codeblock').querySelector('code'),l=b.querySelector('span');navigator.clipboard&&navigator.clipboard.writeText(c.innerText).then(function(){\
 l.textContent='Copied';setTimeout(function(){l.textContent='Copy'},1500)})});\
 var p=document.querySelector('.pages');if(p&&matchMedia('(max-width:760px)').matches)p.open=false;\
 var t=[].slice.call(document.querySelectorAll('.toc a'));function m(){var c=t[0];t.forEach(function(a){var h=document.getElementById(a.hash.slice(1));\
@@ -426,8 +430,10 @@ fn escape(text: &str) -> String {
 /// Builds the site from `docs` into `out`. It fails on a link to a doc that
 /// isn't there, a guide page the site leaves out or can't reach, a `silt`
 /// command the reference doesn't have, and a page for people using Silt
-/// that cites an ADR. Returns the files written.
-pub fn build(docs: &Path, out: &Path) -> Result<Vec<PathBuf>, SiteError> {
+/// that cites an ADR. `demo` is the built demo (`pnpm -C web demo`), which
+/// the landing page frames; without one it leaves its place out. Returns the
+/// pages written.
+pub fn build(docs: &Path, out: &Path, demo: Option<&Path>) -> Result<Vec<PathBuf>, SiteError> {
     let mut pages = Vec::new();
     let mut markdowns = Vec::new();
     for page in PAGES {
@@ -479,119 +485,16 @@ pub fn build(docs: &Path, out: &Path) -> Result<Vec<PathBuf>, SiteError> {
     if let Some(target) = landing.links().iter().find(|target| !docs.join(target).is_file()) {
         return Err(SiteError::BrokenLink { page: LANDING.to_owned(), target: target.clone() });
     }
+    if let Some(figure) = landing.figure_without_a_section() {
+        return Err(SiteError::NoSection { figure });
+    }
     let index = out.join("index.html");
-    write(&index, &landing_document(&landing))?;
+    write(&index, &landing.document(demo.is_some()))?;
     written.push(index);
+    if let Some(demo) = demo {
+        copy_dir(demo, &out.join("demo"))?;
+    }
     Ok(written)
-}
-
-/// `landing.md` cut into the parts the Landing board lays out: the hero
-/// (its title, first paragraph and links), and each `##` section as a feature.
-pub struct Landing {
-    pub hero: Rendered,
-    pub features: Vec<Rendered>,
-}
-
-impl Landing {
-    pub fn read(markdown: &str) -> Landing {
-        let mut chunks = markdown.split("\n## ");
-        let hero = render(LANDING, chunks.next().unwrap_or(""));
-        let features = chunks.map(|chunk| render(LANDING, &format!("# {chunk}"))).collect();
-        Landing { hero, features }
-    }
-
-    fn links(&self) -> Vec<String> {
-        self.features.iter().chain([&self.hero]).flat_map(|part| part.links.iter().cloned()).collect()
-    }
-}
-
-const FEATURE_COLUMNS: usize = 3;
-
-/// A list whose items are ticked, as the board's checklists are.
-fn checklist(items: &[&str]) -> String {
-    let items: String = items.iter().map(|item| format!("<li>{item}</li>")).collect();
-    format!("<ul class=\"checks\">{items}</ul>")
-}
-
-/// The landing page (ADR 0033, the Landing page board), the site's root.
-/// Copy marked as a placeholder stands in until the docs for people and agents write it.
-pub fn landing_document(landing: &Landing) -> String {
-    let mut features: String = landing
-        .features
-        .iter()
-        .map(|feature| {
-            format!(
-                "<article class=\"feature\">{}</article>",
-                feature.body.replacen("<h1>", "<h3>", 1).replacen("</h1>", "</h3>", 1)
-            )
-        })
-        .collect();
-    let short = (FEATURE_COLUMNS - landing.features.len() % FEATURE_COLUMNS) % FEATURE_COLUMNS;
-    features.push_str(&"<div class=\"feature blank\" aria-hidden=\"true\"></div>".repeat(short));
-    let hero = landing.hero.body.replacen("<h1>", "<h1 class=\"display\">", 1);
-    let install = format!(
-        "<div class=\"pill\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code>cargo install --locked --git {REPOSITORY} silt-cli</code>{COPY_BUTTON}</div>"
-    );
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>Silt · {title}</title>\n{FONTS}<style>{NOUS}{STYLE}</style></head>\n\
-         <body class=\"landing\"><header class=\"topbar\"><div class=\"bar wrap\"><a class=\"brand\" href=\"index.html\">{MARK}silt</a>\
-         <nav aria-label=\"site\"><a href=\"#how\">How it works</a><a href=\"#features\">Features</a><a href=\"#self-host\">Self-host</a>\
-         <a href=\"guide/index.html\">Docs</a></nav><span class=\"right\"><a href=\"{REPOSITORY}\">Source</a>\
-         <a class=\"button\" href=\"guide/index.html\">Get started</a></span></div></header>\n\
-         <main>\
-         <section class=\"hero wrap\"><p class=\"eyebrow\"><span class=\"dot\"></span>Open source · AGPL-3.0 · self-hosted</p>{hero}\
-         <!-- placeholder: until there are releases -->{install}</section>\n\
-         <section id=\"how\" class=\"band wrap\"><p class=\"eyebrow\">How it works</p><h2>Leave your desk. The thread comes with you.</h2>\
-         <!-- placeholder -->\
-         <ol class=\"steps\">\
-         <li><span class=\"label\">1 · Laptop</span><h3>Work as you do now</h3><p>Start your agent through Silt, or record a session already running.</p><pre><code>silt claude</code></pre></li>\
-         <li><span class=\"label\">2 · Workstation</span><h3>Pick it up somewhere else</h3><p>Resume on another machine with the code and the conversation as you left them.</p><pre><code>silt resume &lt;thread&gt;</code></pre></li>\
-         <li><span class=\"label\">3 · A fork</span><h3>Try something else</h3><p>Fork from any turn; the original carries on.</p><pre><code>silt fork &lt;thread&gt;</code></pre></li>\
-         <li><span class=\"label\">4 · Review</span><h3>Merge it back with approval</h3><p>Offer the fork as a merge request, reviewed beside the conversation that made it.</p><pre><code>silt mr create</code></pre></li>\
-         </ol></section>\n\
-         <section class=\"agents wrap\"><!-- placeholder --><p class=\"eyebrow\">Works with</p><ul><li>Claude Code</li><li>Codex</li><li>Gemini CLI</li><li>OpenCode</li><li>Copilot CLI</li></ul></section>\n\
-         <section id=\"features\" class=\"band wrap\"><p class=\"eyebrow\">What you get</p><h2>Version control for agent work, not just its output.</h2>\
-         <div class=\"features\">{features}</div></section>\n\
-         <section class=\"band wrap split\"><!-- placeholder --><div><p class=\"eyebrow\">Agents from the browser</p><h2>Answer your agents from anywhere.</h2>\
-         <p>Your agents keep running on your machines. The web app, on a laptop or a phone, shows what each is doing and what it waits on.</p>{browser}</div>\
-         <div class=\"ask\" aria-hidden=\"true\"><span class=\"label\"><span class=\"dot warn\"></span>Agent is asking</span><code>Edit src/retry.rs</code>\
-         <span class=\"meta\">claude · Retry uploads · on workstation</span><span class=\"buttons\"><span class=\"button\">Allow</span><span class=\"button secondary\">Reject</span></span></div></section>\n\
-         <section id=\"self-host\" class=\"band wrap split\"><!-- placeholder --><div><p class=\"eyebrow\">Self-host</p><h2>One binary, your server.</h2>\
-         <p>The sync server and your machine’s daemon are the same binary. Run the server where your team can reach it; read <a href=\"self-hosting.html\">Self-hosting</a>.</p>{server}</div>\
-         <pre class=\"term\"><code>silt server init --data /var/lib/silt --public-url https://silt.example.com\nsilt server run --data /var/lib/silt</code></pre></section>\n\
-         <section class=\"band wrap\"><!-- placeholder --><p class=\"eyebrow\">Where it is</p><h2>Early, and used every day.</h2><div class=\"status\">\
-         <div><h3><span class=\"dot ok\"></span>Works today</h3>{today}</div><div><h3><span class=\"dot info\"></span>Next</h3>{next}</div>\
-         <div><h3><span class=\"dot\"></span>Later</h3>{later}</div></div></section>\n\
-         <section class=\"cta wrap\"><!-- placeholder --><h2>Start a thread you can pick up anywhere.</h2>{install}\
-         <p><a class=\"button\" href=\"guide/index.html\">Get started</a><a class=\"button secondary\" href=\"{REPOSITORY}\">Read the source</a></p></section>\
-         </main>\n<footer><div class=\"wrap\"><a class=\"brand\" href=\"index.html\">{MARK}silt</a>\
-         <nav aria-label=\"footer\"><a href=\"guide/index.html\">Docs</a><a href=\"self-hosting.html\">Self-hosting</a><a href=\"reference/cli.html\">CLI reference</a>\
-         <a href=\"{REPOSITORY}\">Source</a><a href=\"changelog.html\">Changelog</a></nav>\
-         <span class=\"meta\">AGPL-3.0</span></div></footer>{SCRIPT}</body></html>\n",
-        title = escape(&landing.hero.title),
-        browser = checklist(&[
-            "Allow or reject what an agent asks, in place",
-            "Review a merge request a file at a time",
-            "Steer a running agent, or queue the next prompt",
-            "Hear when an agent needs you",
-        ]),
-        server = checklist(&[
-            "Sign in with GitHub, OIDC or a password",
-            "Orgs, teams and who sees each thread",
-            "A systemd unit written for you",
-            "Your history stays on your disks",
-        ]),
-        today = checklist(&[
-            "Hand-off between machines",
-            "Forks and merge requests",
-            "Search across compaction, and the history graph",
-            "Several servers, and projects kept on one machine",
-            "The web app on phones",
-        ]),
-        next = checklist(&["Faster recording and smaller storage", "Docs for people and agents", "A desktop app"]),
-        later = checklist(&["Capture you can rely on", "Your history from day one", "Git and forge interop", "macOS"]),
-    )
 }
 
 /// Whether `page` is for people using Silt rather than working on it: the
@@ -707,6 +610,21 @@ fn write(path: &Path, text: &str) -> Result<(), SiteError> {
     fs::write(path, text).map_err(|source| SiteError::Write { path: path.to_owned(), source })
 }
 
+fn copy_dir(from: &Path, to: &Path) -> Result<(), SiteError> {
+    let unread = |source| SiteError::Read { path: from.to_owned(), source };
+    fs::create_dir_all(to).map_err(|source| SiteError::Write { path: to.to_owned(), source })?;
+    for entry in fs::read_dir(from).map_err(unread)? {
+        let entry = entry.map_err(unread)?;
+        let target = to.join(entry.file_name());
+        if entry.file_type().map_err(unread)?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target).map_err(|source| SiteError::Write { path: target, source })?;
+        }
+    }
+    Ok(())
+}
+
 /// Nous's tokens, the same file the web app styles itself with (ADR 0039).
 const NOUS: &str = include_str!("../../../web/src/nous.css");
 
@@ -751,7 +669,7 @@ svg{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-l
 table{border-collapse:collapse;font-size:14px;line-height:1.5;min-width:100%}
 th,td{padding:8px 12px 8px 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--border)}
 th{font-weight:500;border-bottom-color:var(--border-strong)}td:first-child{font-weight:500;white-space:nowrap}
-.codeblock,.steps pre,.term{color:#efe6d6;background:var(--tobacco-900);border:1px solid light-dark(transparent,var(--border));border-radius:4px}
+.codeblock{color:#efe6d6;background:var(--tobacco-900);border:1px solid light-dark(transparent,var(--border));border-radius:4px}
 .codeblock{margin:20px 0;overflow:hidden}
 .codebar{display:flex;align-items:center;gap:8px;padding:4px 6px 4px 14px;border-bottom:1px solid #3a3127;font-family:var(--font-mono);font-size:11px;color:#b3a68f}
 .copy{display:inline-flex;align-items:center;gap:6px;margin-left:auto;padding:4px 8px;font:500 12px var(--font-sans);color:#b3a68f;background:transparent;border:1px solid transparent;border-radius:2px;cursor:pointer}
@@ -766,57 +684,14 @@ th{font-weight:500;border-bottom-color:var(--border-strong)}td:first-child{font-
 .toc a{display:block;margin-left:-1px;padding:4px 0 4px 12px;border-left:2px solid transparent;color:var(--fg-2);text-decoration:none}
 .toc a:hover{color:var(--fg-1)}.toc a[aria-current]{color:var(--fg-1);border-left-color:var(--accent)}
 @media(max-width:1100px){.layout{grid-template-columns:240px minmax(0,1fr)}.toc{display:none}}
-.wrap{max-width:1200px;margin-left:auto;margin-right:auto;padding-left:24px;padding-right:24px}
-.landing .bar{height:64px}
-.eyebrow{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-family:var(--font-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent-fg)}
-.eyebrow .dot{background:var(--ok)}
-.hero{padding-top:112px;padding-bottom:80px}
-.display{max-width:16ch;font-size:clamp(44px,8vw,88px);font-weight:500;line-height:1.02;letter-spacing:-.03em;margin:0 0 24px}
-.hero .display+p{max-width:620px;font-size:18px;line-height:1.6;color:var(--fg-2)}
-.hero .display+p+p{display:flex;flex-wrap:wrap;gap:10px;margin:28px 0;font-size:0}
-.hero .display+p+p a{display:inline-flex;align-items:center;min-height:40px;padding:0 16px;font:500 14px var(--font-sans);text-decoration:none;border:1px solid var(--border);border-radius:2px;color:var(--fg-1);background:var(--surface-1)}
-.hero .display+p+p a:first-child{color:var(--fg-on-accent);background:var(--accent);border-color:transparent}
-.pill{display:flex;align-items:center;gap:10px;max-width:560px;padding:4px 4px 4px 14px;font-size:13px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:2px}
-.pill code{flex:1;min-width:0;padding:6px 0;background:none;border:0;word-break:break-all}.pill .prompt{font-family:var(--font-mono);color:var(--accent-fg)}
-.pill .copy{color:var(--fg-2)}.pill .copy:hover{color:var(--fg-1);background:var(--surface-2)}
-.band{padding-top:96px;padding-bottom:96px;border-top:1px solid var(--border)}
-.band h2{max-width:18ch;font-size:clamp(28px,4vw,40px);font-weight:500;letter-spacing:-.02em;line-height:1.12;margin:0 0 40px}
-.steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:32px}
-.steps li{display:flex;flex-direction:column;gap:8px}
-.label{font-family:var(--font-mono);font-size:11px;color:var(--fg-2);letter-spacing:.04em}
-.steps h3,.feature h3,.status h3{font-size:17px;font-weight:500;margin:0}.steps p{margin:0 0 8px;color:var(--fg-2);font-size:14px;line-height:1.6}
-.steps pre,.term,.feature .codeblock pre{white-space:pre-wrap;word-break:break-word}
-.steps pre,.term{margin:auto 0 0;padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6}
-.agents{padding-bottom:64px}.agents .eyebrow{color:var(--fg-2)}.agents ul{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
-.agents li{font-family:var(--font-mono);font-size:13px;padding:6px 12px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:2px}
-.features{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:4px;overflow:hidden}
-.feature{padding:28px;background:var(--bg);font-size:14px;line-height:1.65}.feature p{color:var(--fg-2)}.feature .codeblock{margin:16px 0 0}
-.feature ul{padding-left:18px;color:var(--fg-2)}
-.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px;align-items:center}.split>div>p:not(.eyebrow){color:var(--fg-2);font-size:15px;line-height:1.65;max-width:520px}
-.checks{list-style:none;margin:20px 0 0;padding:0;display:flex;flex-direction:column;gap:10px;font-size:14px}
-.checks li{display:flex;gap:10px}.checks li::before{content:'';flex:none;width:12px;height:6px;margin-top:6px;border-left:1.5px solid var(--ok);border-bottom:1.5px solid var(--ok);transform:rotate(-45deg)}
-.ask{display:flex;flex-direction:column;gap:10px;max-width:380px;justify-self:center;width:100%;padding:16px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow-2)}
-.ask .label{display:flex;align-items:center;gap:6px;text-transform:uppercase}.ask code{font-size:15px;font-weight:500}.ask .meta{font-family:var(--font-mono);font-size:12px;color:var(--fg-2)}
-.ask .buttons{display:grid;grid-template-columns:1fr 1fr;gap:8px}.ask .button{min-height:44px;font-size:14px;cursor:default}
-.status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px}.status h3{display:flex;align-items:center;gap:8px}.status .checks li::before{display:none}.status .checks{color:var(--fg-2)}
-.cta{padding-top:112px;padding-bottom:112px;border-top:1px solid var(--border);text-align:center}
-.cta h2{max-width:20ch;margin:0 auto 32px;font-size:clamp(32px,5vw,56px);font-weight:500;letter-spacing:-.02em;line-height:1.08}
-.cta .pill{margin:0 auto 24px;text-align:left}.cta p{display:flex;justify-content:center;gap:10px}.cta .button{min-height:40px;padding:0 16px;font-size:14px}
-footer{border-top:1px solid var(--border);font-size:13px;color:var(--fg-2)}
-footer .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;padding-top:32px;padding-bottom:32px}
-footer nav{display:flex;flex-wrap:wrap;gap:4px 20px}footer nav a{color:var(--fg-2);text-decoration:none}footer nav a:hover{color:var(--fg-1)}
-footer .meta{margin-left:auto;font-family:var(--font-mono);font-size:11px}
-@media(max-width:900px){.steps{grid-template-columns:repeat(2,minmax(0,1fr))}.features,.status,.split{grid-template-columns:minmax(0,1fr)}.feature.blank{display:none}}
 @media(max-width:760px){.layout{display:block}.sidebar{position:static;height:auto;padding:0 16px;border-right:0;border-bottom:1px solid var(--border)}
 .pages>summary{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;font-weight:500;cursor:pointer;list-style:none}
 .pages>summary::-webkit-details-marker{display:none}.pages>summary::after{content:'';width:6px;height:6px;margin-left:auto;border-right:1.5px solid var(--fg-2);border-bottom:1.5px solid var(--fg-2);transform:rotate(45deg)}
 .pages[open]>summary::after{transform:rotate(-135deg)}.pages[open]{padding-bottom:12px}
-.docs main{padding:24px 16px 48px}.docs h1{font-size:30px}.bar,.wrap{padding-left:16px;padding-right:16px}
+.docs main{padding:24px 16px 48px}.docs h1{font-size:30px}.bar{padding-left:16px;padding-right:16px}
 .docs .topbar nav{order:3;width:100%;overflow-x:auto;padding-bottom:4px}.docs .bar{flex-wrap:wrap;height:auto;padding-top:6px}
-.landing .topbar nav,.landing .topbar .right a:not(.button){display:none}
-.steps{grid-template-columns:minmax(0,1fr)}.hero{padding-top:56px;padding-bottom:56px}.band{padding-top:64px;padding-bottom:64px}
-.sidebar a,.toc a,.topbar a,.copy,.button,footer nav a,.edit a,.crumb a,.brand{min-height:44px;display:flex;align-items:center}
-.topbar nav a,.copy,.button{display:inline-flex}.hero .display+p+p a{min-height:44px}footer .meta{margin-left:0}}
+.sidebar a,.toc a,.topbar a,.copy,.button,.edit a,.crumb a,.brand{min-height:44px;display:flex;align-items:center}
+.topbar nav a,.copy,.button{display:inline-flex}}
 "#;
 
 #[cfg(test)]
@@ -874,7 +749,7 @@ mod tests {
     fn the_repositorys_docs_build_with_every_link_in_place() {
         let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
         let out = tempfile::tempdir().expect("temp dir");
-        let written = build(&docs, out.path()).expect("the site builds");
+        let written = build(&docs, out.path(), None).expect("the site builds");
         assert_eq!(written.len(), PAGES.len() + GENERATED.len() + 1);
         let handoff = fs::read_to_string(out.path().join("guide/handoff.html")).expect("read");
         assert!(handoff.contains("<title>Hand off a thread to another machine · Silt</title>"));
@@ -911,7 +786,7 @@ mod tests {
         let copy = tempfile::tempdir().expect("temp dir");
         let docs = copy.path().join("docs");
         fs::create_dir_all(&docs).expect("mkdir");
-        copy_dir(&root.join("docs"), &docs);
+        super::copy_dir(&root.join("docs"), &docs).expect("copy");
         fs::copy(root.join("CHANGELOG.md"), copy.path().join("CHANGELOG.md")).expect("copy");
         (copy, docs)
     }
@@ -927,7 +802,7 @@ mod tests {
         )
         .expect("write");
         let out = tempfile::tempdir().expect("temp dir");
-        build(&docs, out.path()).expect("the site builds");
+        build(&docs, out.path(), None).expect("the site builds");
         let changelog = fs::read_to_string(out.path().join("changelog.html")).expect("read");
         assert!(
             changelog.contains(
@@ -937,7 +812,7 @@ mod tests {
         );
 
         fs::write(copy.path().join("changes/999999-bad.new.md"), "- Bad.\n").expect("write");
-        let error = build(&docs, out.path()).expect_err("the build fails");
+        let error = build(&docs, out.path(), None).expect_err("the build fails");
         assert!(matches!(error, SiteError::Changelog(changelog::ChangelogError::BadName { .. })), "{error}");
     }
 
@@ -946,7 +821,7 @@ mod tests {
         let (_copy, docs) = copy_of_the_docs();
         fs::write(docs.join("adr/0001-another.md"), "# 0001: Another\n\n- Status: accepted\n").expect("write");
         let out = tempfile::tempdir().expect("temp dir");
-        let error = build(&docs, out.path()).expect_err("the build fails");
+        let error = build(&docs, out.path(), None).expect_err("the build fails");
         assert!(matches!(error, SiteError::Adr(adr::AdrError::Duplicate { number: 1, .. })), "{error}");
     }
 
@@ -955,7 +830,7 @@ mod tests {
         let (_copy, docs) = copy_of_the_docs();
         fs::write(docs.join("guide/lost.md"), "# Lost\n").expect("write");
         let out = tempfile::tempdir().expect("temp dir");
-        let error = build(&docs, out.path()).expect_err("the build fails");
+        let error = build(&docs, out.path(), None).expect_err("the build fails");
         assert!(matches!(error, SiteError::NotAPage { ref page } if page == "guide/lost.md"), "{error}");
     }
 
@@ -966,7 +841,7 @@ mod tests {
         let text = fs::read_to_string(&handoff).expect("read");
         fs::write(&handoff, format!("{text}\nThen `silt frobnicate --now`.\n")).expect("write");
         let out = tempfile::tempdir().expect("temp dir");
-        let error = build(&docs, out.path()).expect_err("the build fails");
+        let error = build(&docs, out.path(), None).expect_err("the build fails");
         assert_eq!(error.to_string(), "guide/handoff.md names `silt frobnicate`, which isn't in the command-line reference");
     }
 
@@ -977,20 +852,7 @@ mod tests {
         let text = fs::read_to_string(&handoff).expect("read");
         fs::write(&handoff, format!("{text}\nThe design is in [ADR 0009](../adr/0009-sync-and-handoff.md).\n")).expect("write");
         let out = tempfile::tempdir().expect("temp dir");
-        let error = build(&docs, out.path()).expect_err("the build fails");
+        let error = build(&docs, out.path(), None).expect_err("the build fails");
         assert!(matches!(error, SiteError::CitesAnAdr { ref page } if page == "guide/handoff.md"), "{error}");
-    }
-
-    fn copy_dir(from: &Path, to: &Path) {
-        for entry in fs::read_dir(from).expect("read dir") {
-            let entry = entry.expect("entry");
-            let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
-                fs::create_dir_all(&target).expect("mkdir");
-                copy_dir(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), &target).expect("copy");
-            }
-        }
     }
 }

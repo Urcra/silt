@@ -1,0 +1,3 @@
+@import '../src/index.css';
+/* This build's root is demo/, so Tailwind is told where the app's classes are. */
+@source '../src';

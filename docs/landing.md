@@ -1,46 +1,68 @@
-# Every coding agent, under your control
+# Run any coding agent. Keep everything it does.
 
-Silt runs the coding agents you already use, and models on your own machine, from one desktop app. Each gets the same controls and more abilities than it has alone, works in a sandbox under your rules, and keeps its work on machines you own. It's open source, and you host it yourself.
+Silt runs Claude Code, Codex and the other agents you use from one desktop app. Each thread keeps its files, its conversation and the agent's session together, so you can move it to another machine, fork it, and merge it back.
 
-[Get started](guide/index.md) · [Host a server](self-hosting.md) · [Source](https://github.com/Urcra/silt)
+[Download the nightly](https://github.com/Urcra/silt/releases/tag/nightly) · [Read the guide](guide/index.md)
 
-## Any agent, one place
-Claude Code, Codex, Qudiks, Gemini CLI, Antigravity CLI, OpenCode, GitHub Copilot CLI, any agent that speaks ACP, or Silt's own agent on a local model. Pick one under the prompt box, with its model and how hard it thinks. The composer, the permission presets, steering mid-turn, the review and the history are the same for each, and a thread can move to another agent with its conversation. [Your agents](guide/agents.md).
+## What changes when an agent runs in Silt
+Silt drives the agent's own CLI, signed in as you are, and adds what the agent lacks. Each row works for every agent it runs, as far as that agent allows.
 
-## More from every agent
-What Silt adds is offered to every agent, not one vendor's:
-- history across compaction, searchable by the agent itself;
-- your repository's skills and rules, for agents that don't read them;
-- **Auto** for agents without an auto mode, where a judge checks each command;
-- other agents to ask: a review on another model, or the tests from another harness;
-- deep research, artifacts, and computer use in each model's own format;
-- usage and estimated cost across all of them.
+| | An agent on its own | In Silt |
+|---|---|---|
+| **Its context fills up** | Earlier work shrinks to a summary | It searches the whole history, word for word |
+| **You change machine** | You commit half-done work and explain it again | Files, conversation and session arrive together, uncommitted edits too |
+| **You want a second opinion** | You paste the diff into another tool | It asks an agent on another model and gets the report back |
+| **A teammate takes over** | They get a branch and have to guess why | They fork the thread, read why, and send a merge request |
+| **It runs a command** | You approve each one, or let them all through | A judge checks each command and says why it refused |
+| **It needs a credential** | It can read yours | In the sandbox it holds a placeholder, and Silt adds the real one on the way out |
 
-## Sandboxed, under your rules
-In Silt's sandbox an agent works in its checkout with your toolchains, without your SSH keys, cloud credentials, other projects or a way into production. Credentials it needs are added on the way out, so it never holds them. Workspaces keep work and personal projects apart, each with the agents it allows and how much they may do without asking, and an org can set those rules for its members. [Silt's sandbox](guide/sandbox.md).
+## A thread goes where the work goes
+Stop on your laptop and carry on at your desk. The other machine gets the files as you left them, the conversation, and the agent's own session where it can be restored. Fork from any turn to try something else, and merge the fork back with its conversation once someone approved it.
 
-## Your data stays yours
-Silt sends no telemetry, now or in the future, and has no service of its own to send anything to. Your threads go to the servers you run and nowhere else. Turn on Offline and Silt connects only to those servers. What leaves is what your agent sends its own model provider, and with a local model, the conversation stays on your machine. [Data protection](guide/data-protection.md) · [What Silt sends over the network](guide/network.md).
+Every message, tool call and edit is kept, so you can always find which prompt changed a line. [How a hand-off works](guide/handoff.md) · [Forks and merge requests](guide/forks-and-merge-requests.md)
 
-## Stop on your laptop, continue at your desk
-Pick a thread up on any of your machines with the same files, the same conversation, and the agent's own session, so it remembers what it was doing. There's no work-in-progress commit to make first. Your phone follows along through the hosted app, and answers your agents' questions. [How a hand-off works](guide/handoff.md).
+## Agents work without your keys
+In Silt's sandbox an agent sees its checkout and the tools it builds with. Your SSH keys, cloud credentials and other projects aren't there to find, and neither is a way into production.
 
-## Fork it, then merge it back
-Try something else from any turn, with the code and conversation as they were then. Fork a teammate's half-finished work, carry it on in your own agent, and offer it back as a merge request for them to approve. Every message, tool call and edit is kept, before and after the agent compacts its context, so you can always find which turn changed a file.
+You set the rules per workspace, so work and personal projects stay apart, and an org can set them for its members. The sandbox runs on Linux and WSL today; the macOS one is written but untried. [What the sandbox protects, and what it doesn't](guide/sandbox.md)
 
-## In your terminal too
-Prefer the terminal? `silt claude`, `silt codex` and the others run your agent CLI through Silt with the same threads and history, and `silt tui` shows your threads and chats there.
+## Every agent gets the same abilities
+What Silt adds goes to all of them, not to one vendor's.
+
+- **Ask another agent.** Have Codex review what Claude Code wrote, or hand the tests to a cheaper model. [Asking agents](guide/asking-agents.md)
+- **Auto for everyone.** Agents with no auto mode of their own get a judge that reads each command first. [Auto](guide/auto.md)
+- **Deep research.** Several agents investigate a question in parallel and write one report with checked citations. [Deep research](guide/deep-research.md)
+- **Artifacts.** Pages, sheets, decks and whiteboards that open beside the conversation, and that you edit together. [Artifacts](guide/artifacts.md)
+- **Computer use.** A virtual desktop per thread, so an agent can open what it built. Linux for now. [Computer use](guide/computer-use.md)
+- **Skills and rules.** Your repository's instructions reach agents that don't read them by themselves. [Your agents](guide/agents.md)
+- **Local models.** Run Silt's own agent or Claude Code on a model this machine runs. [Local models](guide/local-models.md)
+- **One count of cost.** Tokens and estimated spend across every agent, project and model. [Usage and cost](guide/usage.md)
+
+## Your data stays on your machines
+Silt sends no telemetry, and there is no Silt service to send any to. Threads go to the servers you run and nowhere else. Turn on Offline, and Silt connects only to those.
+
+What leaves is what your agent sends its model provider. With a local model, nothing does. [Data protection](guide/data-protection.md) · [Every connection Silt makes](guide/network.md)
+
+## Bring your team, on your server
+The server is the same binary as the app's daemon. It gives a team forks of each other's threads with review, sign-in through GitHub or OIDC, one policy for every member's agents, and a hosted app that answers agents from a phone.
 
 ```sh
-silt claude                 # on the laptop
-silt resume <thread>        # at the desk
+silt server init --data /var/lib/silt --public-url https://silt.example.com
+silt server run --data /var/lib/silt
 ```
 
-## For a team, on your own server
-One binary runs both the sync server and your machine's daemon. A team gets:
-- one org per server, with sign-in through GitHub or OIDC and a policy for every member's agents;
-- forks of each other's work, with merge requests and review;
-- a hosted app for browsers and phones;
-- work for several groups from one machine, or a project kept off every server. [Several servers](guide/servers.md).
+[Host a server](self-hosting.md) takes about ten minutes.
 
-Silt is licensed under the AGPL-3.0.
+## Stay in the terminal if you like
+Put `silt` in front of the CLI you already run. It records into the same threads, and `silt tui` shows them there.
+
+```sh
+silt claude
+silt log
+silt resume <thread>
+```
+
+[The terminal UI](guide/tui.md)
+
+## Where Silt is today
+Silt is in alpha. There are nightly builds and no stable release yet, and the sync protocol still changes, so machines and server update together. Linux and WSL 2 are the most tested. Windows and macOS build every night and have had less use on real machines; nothing is signed yet, so both warn the first time.

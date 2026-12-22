@@ -81,6 +81,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
 - Built, not committed:
   - `web/src/wasm/`: `pnpm -C web wasm`;
   - `web/dist/`: `pnpm -C web build`;
+  - `web/demo-dist/`: `pnpm -C web demo`, the landing page's demo (`web/demo/`);
   - `target/site/`: `cargo run -p silt-site`.
 
 ## Test fixtures
