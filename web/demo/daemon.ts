@@ -17,10 +17,12 @@ import type {
   MrDetails,
   NetworkView,
   Resumed,
+  Reverted,
   SearchResult,
   StartOptions,
   ThemeCatalog,
   ThemeSummary,
+  ThreadLink,
   ThreadOpened,
   TurnInfo,
   UpdateView,
@@ -29,8 +31,9 @@ import type {
 } from '../src/api.generated'
 import { DEFAULT_APPEARANCE } from '../src/theme'
 import { type Files, diffOf, statsOf } from './diff'
-import { type Step, afterPermission, turnFor } from './turns'
-import { prompted } from './script'
+import { SETTINGS } from './settings'
+import { type Step, afterEscalation, afterPermission, talkFor, turnFor } from './turns'
+import { entry, prompted } from './script'
 import { ofOneThread, overview } from './usage'
 import * as world from './world'
 import type { Thread } from './world'
@@ -146,7 +149,7 @@ async function play(thread: Thread, steps: Step[]) {
   running.get(id)?.abort()
   const stopper = new AbortController()
   running.set(id, stopper)
-  changeStatus(thread, { state: 'working', permissions: [], streaming: '', thinking: '' })
+  changeStatus(thread, { state: 'working', permissions: [], escalations: [], streaming: '', thinking: '' })
   try {
     for (const step of steps) {
       await pause(step.wait ?? 500, stopper.signal)
@@ -171,12 +174,15 @@ async function play(thread: Thread, steps: Step[]) {
 function prompt(thread: Thread, text: string) {
   thread.status ??= world.statusOf(agentIdOf(thread.summary.agent), 'idle', true)
   record(thread, prompted(text))
-  void play(thread, turnFor(text, thread.preset, thread.status.agent, `d${++made}`))
+  const { agent } = thread.status
+  // A chat has no project, and the notes no tests to run.
+  const steps = thread.summary.repo === world.FERRY ? turnFor(text, thread.preset, agent, `d${++made}`) : talkFor(agent)
+  void play(thread, steps)
 }
 
 function stop(thread: Thread, state: 'idle' | 'stopped') {
   running.get(thread.summary.id)?.abort()
-  changeStatus(thread, { state, permissions: [], streaming: '', thinking: '' })
+  changeStatus(thread, { state, permissions: [], escalations: [], streaming: '', thinking: '' })
 }
 
 // ---- What each path answers
@@ -271,7 +277,7 @@ function start(body: Partial<StartOptions> & { agent: string; thread?: string; c
     last_ms: Date.now(),
     ...(project
       ? { repo: project.repo, workspace: project.workspace, server: project.server, local_only: project.home === 'local' }
-      : {}),
+      : { repo: '', workspace: null, server: null }),
   })
   const thread: Thread = {
     summary,
@@ -346,6 +352,15 @@ function decide(id: string, status: string) {
   if (status === 'approved') {
     target.files = { ...target.files, ...world.MR_FILES }
     from.summary = { ...from.summary, merged: true }
+    // Silt's word to the agent of it, which starts a turn of its own.
+    record(target, entry('notice', `${mr.title} was merged into this thread.`))
+    record(
+      target,
+      entry(
+        'merge',
+        `merged "${mr.title}" from fork ${mr.fork.slice(-12)}: ${mr.summary}\n\n**mira's fork ended with:** ${from.history.at(-1)?.text}`,
+      ),
+    )
   }
   tell({ event: 'mrs' })
   tell({ event: 'threads' })
@@ -471,6 +486,46 @@ function graph(query: URLSearchParams): GraphRow[] {
 
 const none: Answer = () => []
 
+/** Links people made in the demo, which open nothing. */
+const links = new Map<string, ThreadLink[]>()
+
+function makeLink(thread: Thread, body: Body): ThreadLink {
+  const { id } = thread.summary
+  const link: ThreadLink = {
+    id: ++made,
+    created_ms: Date.now(),
+    expires_ms: Date.now() + Number(body.days ?? 7) * 24 * 3600_000,
+    frozen: body.frozen === true,
+    revoked: false,
+    url: `${world.SERVER}/r/demo-link-${made}`,
+    artifact: null,
+  }
+  links.set(id, [...(links.get(id) ?? []), link])
+  return link
+}
+
+function revert(thread: Thread, turn: number): Reverted {
+  const { id } = thread.summary
+  stop(thread, 'idle')
+  const from = turnsOf(thread)[turn]?.entry ?? thread.history.length
+  thread.history = thread.history.map((entry) => (entry.index >= from ? { ...entry, rewound: true } : entry))
+  const undone = [...thread.byTurn].filter(([number]) => number > turn).sort(([a], [b]) => b - a)
+  const files = [...new Set(undone.flatMap(([, changed]) => Object.keys(changed)))]
+  for (const [number, changed] of undone) {
+    for (const [path, { before }] of Object.entries(changed))
+      thread.files = { ...thread.files, [path]: { before: thread.files[path]?.before ?? null, after: before } }
+    thread.byTurn.delete(number)
+  }
+  tell({ event: 'lagged' })
+  return { thread: id, turn, files, unrestored: [] }
+}
+
+function requestChanges(id: string, reason: string) {
+  merges = merges.map((mr) => (mr.id === id ? { ...mr, changes_requested: reason } : mr))
+  tell({ event: 'mrs' })
+  return merges.find((mr) => mr.id === id)
+}
+
 /** Each path the demo answers, `:` standing for an id. */
 const ROUTES: Record<string, Answer> = {
   'GET /api/threads': () => [...threads.values()].map((thread) => thread.summary),
@@ -541,6 +596,7 @@ const ROUTES: Record<string, Answer> = {
           : [],
       ),
     ),
+  ...Object.fromEntries(Object.entries(SETTINGS).map(([path, answer]) => [`GET ${path}`, () => answer])),
   'GET /api/graph': ({ query }) => graph(query),
   'GET /api/usage': ({ query }) => overview([...threads.values()], query),
   'GET /api/threads/:/usage': ofThread(ofOneThread),
@@ -574,7 +630,31 @@ const ROUTES: Record<string, Answer> = {
   'POST /api/threads/:/comments': ofThread(comment),
   'GET /api/threads/:/queue': ofThread((thread) => thread.queue),
   'GET /api/threads/:/commits': none,
-  'GET /api/threads/:/links': none,
+  'GET /api/threads/:/links': ({ ids }) => links.get(ids[0]) ?? [],
+  'POST /api/threads/:/links': ofThread(makeLink),
+  'POST /api/threads/:/visibility': ofThread((thread, body) => {
+    thread.summary = { ...thread.summary, visibility: String(body.visibility) }
+    tell({ event: 'threads' })
+    return 'set'
+  }),
+  'POST /api/threads/:/revert': ofThread((thread, body) => revert(thread, Number(body.turn))),
+  'GET /api/threads/:/turns/:/unrestorable': none,
+  'POST /api/threads/:/comments/sent': ofThread((thread, body) => {
+    const sent = new Set(body.comments as string[])
+    thread.comments = thread.comments.map((comment) => (sent.has(comment.id) ? { ...comment, sent: true } : comment))
+    tell({ event: 'thread', thread: thread.summary.id, deltas: thread.history.length })
+    return thread.comments
+  }),
+  'POST /api/threads/:/comments/:/resolve': ofThread((thread, _, __, ids) => {
+    thread.comments = thread.comments.map((comment) => (comment.id === ids[1] ? { ...comment, resolved: true } : comment))
+    tell({ event: 'thread', thread: thread.summary.id, deltas: thread.history.length })
+    return thread.comments.find((comment) => comment.id === ids[1])
+  }),
+  'POST /api/threads/:/agent/escalation': ofThread((thread, body) => {
+    const asked = thread.status?.escalations[0]
+    if (asked) void play(thread, afterEscalation(asked, body.allow === true))
+    return 'answered'
+  }),
   'GET /api/threads/:/unwritten': none,
   'GET /api/threads/:/waiting': none,
   'GET /api/threads/:/mcp-missing': none,
@@ -670,6 +750,8 @@ const ROUTES: Record<string, Answer> = {
     return 'marked'
   },
   'POST /api/mrs/:/approve': ({ ids }) => decide(ids[0], 'approved'),
+  'POST /api/mrs/:/request-changes': ({ ids, body }) => requestChanges(ids[0], String(body.reason ?? '')),
+  'POST /api/mrs/:/guide': () => 'The guide is there already.',
   'POST /api/mrs/:/decline': ({ ids, body }) => decide(ids[0], `declined: ${String(body.reason ?? '')}`),
 }
 

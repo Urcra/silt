@@ -1,6 +1,6 @@
 // What the demo's agents do when someone answers or prompts them: the same events a real turn sends, from a script.
 
-import type { PermissionAsked, Preset } from '../src/api.generated'
+import type { EscalationAsked, PermissionAsked, Preset } from '../src/api.generated'
 import * as s from './script'
 
 export type Step = { wait?: number } & ({ draft: s.Draft } | { file: string; after: string } | { ask: PermissionAsked })
@@ -16,6 +16,7 @@ test upload::survives_a_503 ... ok
 test result: ok. 41 passed; 0 failed`
 
 const CHECK = 'cargo test --quiet'
+export const PUSH = 'git push origin HEAD:main'
 
 const asked = (call: string): PermissionAsked => ({
   id: Date.now(),
@@ -45,11 +46,32 @@ export function afterPermission({ title, tool_call }: PermissionAsked, allowed: 
     step(s.usage('m4', 'claude-opus-5-5', 1200, 21_000, 260), 100),
     step(
       s.said(
-        "All 41 tests pass, with both of Codex's points fixed:\n\n- Each client waits a random time under the ceiling, so they no longer come back together\n- A `Retry-After` from the server wins, up to 30 seconds\n\nThe changes are beside this conversation. Click a line to comment on it, and I'll pick that up.",
+        "All 41 tests pass, with both of Codex's points fixed:\n\n- Each client waits a random time under the ceiling, so they no longer come back together\n- A `Retry-After` from the server wins, up to 30 seconds\n\nThe changes are beside this conversation. Comment on any line and choose **Finish review**, and I'll pick that up.",
       ),
     ),
   ]
 }
+
+/** What the agent does once the person said whether a call Auto refused may go through. */
+export function afterEscalation({ call }: EscalationAsked, allowed: boolean): Step[] {
+  if (!allowed) return [step(s.said("Then I'll leave it. The upgrade stays in your checkout, for you to review and push."))]
+  return [
+    step(s.auto({ call: `${call}-again`, verdict: 'granted', reason: 'You allowed it once.', judge: null, ms: null }), 200),
+    step(s.ran(`${call}-again`, PUSH, 'Push the upgrade'), 100),
+    step(s.answered(`${call}-again`, 'To github.com:skerry/ferry\n   4be392f..a81c07d  HEAD -> main', 0), 1500),
+    step(s.said('Pushed to `main`, as you allowed. The next push asks you again.')),
+  ]
+}
+
+/** An answer where there is no code to change. */
+export const talkFor = (agent: string): Step[] => [
+  step(
+    s.said(
+      `This demo has no model behind it, so ${agent} can't answer that here. In Silt you would get its reply in this place, and could go on from it, fork it, or hand it to another agent.\n\nTo see an agent change code, start a thread in **ferry**.`,
+    ),
+    700,
+  ),
+]
 
 /** A turn for whatever someone typed, saying plainly that no model reads it. */
 export function turnFor(prompt: string, preset: Preset, agent: string, id: string): Step[] {

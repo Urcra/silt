@@ -64,6 +64,26 @@ export function scrollInside() {
   }
 }
 
+/**
+ * Follows the app's plain links in the page's own history: there is one page here, whatever its URL says. Links out
+ * open beside the demo rather than in its place.
+ */
+export function keepLinksInside(go: (path: string) => void) {
+  document.addEventListener('click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a') : null
+    if (!link || event.defaultPrevented || link.hasAttribute('download')) return
+    const [to, base] = [new URL(link.href, document.baseURI), new URL(document.baseURI)]
+    if (to.origin !== base.origin) {
+      link.target = '_blank'
+      link.rel = 'noopener'
+      return
+    }
+    event.preventDefault()
+    const path = to.pathname.startsWith(base.pathname) ? to.pathname.slice(base.pathname.length - 1) : to.pathname
+    go(path + to.search + to.hash)
+  })
+}
+
 /** Follows the page around the demo: its light or dark, when it says one, and where it asks to `go`. */
 export function followPage(go: (place: string) => void) {
   if (window.parent === window) return
@@ -71,7 +91,9 @@ export function followPage(go: (place: string) => void) {
     if (event.source !== window.parent) return
     const { siltTheme, siltGo } = (event.data ?? {}) as { siltTheme?: unknown; siltGo?: unknown }
     if (siltTheme === 'light' || siltTheme === 'dark' || siltTheme === 'system') applyMode(siltTheme)
-    if (typeof siltGo === 'string') go(siltGo)
+    if (typeof siltGo !== 'string') return
+    go(siltGo)
+    window.parent.postMessage({ siltDemo: 'went' }, '*')
   })
   window.parent.postMessage({ siltDemo: 'ready' }, '*')
 }

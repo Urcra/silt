@@ -34,7 +34,7 @@ const TOUR: &[(&str, &str)] = &[
     ("waiting", "Answer an agent"),
     ("review", "Merge a teammate’s fork"),
     ("new", "Start a thread"),
-    ("auto", "See what Auto refused"),
+    ("auto", "Overrule Auto’s refusal"),
     ("usage", "Compare what agents cost"),
 ];
 
@@ -81,9 +81,12 @@ impl Landing {
         let try_it = if demo { "<a href=\"#try\">Try it</a>" } else { "" };
         format!(
             "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-             <title>Silt · {title}</title><meta name=\"description\" content=\"{description}\">\n{FONTS}<style>{NOUS}{STYLE}{PAGE_STYLE}</style></head>\n\
+             <title>Silt · {title}</title><meta name=\"description\" content=\"{description}\">\
+             <meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"Silt\">\
+             <meta property=\"og:title\" content=\"{title}\"><meta property=\"og:description\" content=\"{description}\">\
+             <link rel=\"icon\" href=\"{ICON}\">\n{FONTS}<style>{NOUS}{STYLE}{PAGE_STYLE}</style></head>\n\
              <body class=\"landing\"><header class=\"topbar\"><div class=\"bar wrap\"><a class=\"brand\" href=\"index.html\">{MARK}silt</a>\
-             <nav aria-label=\"site\">{try_it}<a href=\"#features\">Features</a><a href=\"self-hosting.html\">Self-hosting</a>\
+             <nav aria-label=\"site\"><span>{try_it}<a href=\"#features\">Features</a><a href=\"self-hosting.html\">Self-hosting</a></span>\
              <a href=\"guide/index.html\">Docs</a></nav><span class=\"right\"><a href=\"{REPOSITORY}\">GitHub</a>\
              <a class=\"button\" href=\"#get\">Download</a></span></div></header>\n\
              <main><section class=\"hero\"><div class=\"wrap words\">{hero}<p class=\"facts\">Open source under AGPL-3.0. Linux, macOS and Windows, in alpha.</p></div>\
@@ -131,8 +134,11 @@ impl Landing {
     }
 }
 
+/// The app's own icon, in the page as the site ships no images.
+const ICON: &str = "data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%20512%20512%27%3E%20%20%3Crect%20width=%27512%27%20height=%27512%27%20rx=%2796%27%20fill=%27%231f2a37%27/%3E%20%20%3Cpath%20d=%27M96%20176c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%237dd3c0%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%20%20%3Cpath%20d=%27M96%20272c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%23a7e3d6%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%20%20%3Cpath%20d=%27M96%20368c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%23d6f2eb%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%3C/svg%3E";
+
 const DESCRIPTION: &str = "Silt is an open-source, self-hosted desktop app that runs Claude Code, Codex and other coding agents. \
-    Move a thread between machines, fork it with its conversation, and keep agents away from your credentials.";
+    Keep agents away from your credentials, keep every thread's whole history, and merge a fork back with its conversation.";
 
 fn try_it_section() -> String {
     let tour: String = TOUR
@@ -143,9 +149,9 @@ fn try_it_section() -> String {
         })
         .collect();
     format!(
-        "<div id=\"try\" class=\"wrap try\"><div class=\"tour\" role=\"group\" aria-label=\"What to try\">{tour}</div>\
+        "<div id=\"try\" class=\"wrap try\"><a class=\"skip\" href=\"#features\">Skip the demo</a><div class=\"tour\" role=\"group\" aria-label=\"What to try\">{tour}</div>\
          <div class=\"window\"><iframe src=\"demo/index.html\" title=\"Silt, running in this page\" loading=\"lazy\"></iframe></div>\
-         <p class=\"note\">This is the app itself, on made-up threads. Click anything. The agents follow a script, no model runs, and nothing leaves this page. \
+         <p class=\"note\">This is the app itself, on made-up threads, and most of it works. The agents follow a script, no model runs, and nothing you type leaves this page. \
          <a href=\"demo/index.html\" target=\"_blank\" rel=\"noopener\">Open it full size</a></p></div>"
     )
 }

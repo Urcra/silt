@@ -5,7 +5,7 @@ import { createMemoryHistory } from '@tanstack/react-router'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './demo.css'
-import { followPage, forgetful, quietFocus, scrollInside } from './frame'
+import { followPage, forgetful, keepLinksInside, quietFocus, scrollInside } from './frame'
 import { install } from './daemon'
 import { BUMP, MR, RETRY } from './world'
 
@@ -26,6 +26,7 @@ install()
 // After the stand-ins: the app reads its storage and its daemon as it loads.
 const [{ default: App }, { router }] = await Promise.all([import('../src/App'), import('../src/router')])
 router.update({ ...router.options, basepath: '/', history: createMemoryHistory({ initialEntries: [PLACES.waiting] }) })
+keepLinksInside((path) => router.history.push(path))
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

@@ -1,9 +1,9 @@
 import { beforeAll, expect, test, vi } from 'vitest'
-import type { HistoryPage, MrDetails, ThreadSummary } from '../src/api.generated'
+import type { CommentView, HistoryPage, LiveState, MrDetails, ThreadLink, ThreadSummary } from '../src/api.generated'
 import { parseFiles } from '../src/diffParse'
 import { install } from './daemon'
 import { diffOf, statsOf } from './diff'
-import { MR, RETRY } from './world'
+import { BUMP, MR, RETRY } from './world'
 
 const ask = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
   const response = await fetch(path, { method, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -59,16 +59,44 @@ test('a prompt says that no model reads it, and its changes hold what was typed'
   expect(await ask<string>('GET', `/api/threads/${id}/diff`)).toContain('+Add a dry run')
 })
 
+test('a link can be made and shows in the list, and sent comments are marked so', async () => {
+  const link = await ask<ThreadLink>('POST', `/api/threads/${RETRY}/links`, { days: 7, frozen: false, artifact: null })
+  expect(link.url).toContain('demo-link')
+  expect(await ask<ThreadLink[]>('GET', `/api/threads/${RETRY}/links`)).toHaveLength(1)
+  const on = { on: 'lines', path: 'src/retry.rs', start: 5, end: 5 }
+  const { id } = await ask<CommentView>('POST', `/api/threads/${RETRY}/comments`, { on, text: 'Why five?' })
+  const [comment] = await ask<CommentView[]>('POST', `/api/threads/${RETRY}/comments/sent`, { comments: [id] })
+  expect(comment).toMatchObject({ sent: true, location: { at: 'lines', start: 5 } })
+})
+
+test('reverting to a turn puts its files back and marks what came after', async () => {
+  await ask('POST', `/api/threads/${RETRY}/revert`, { turn: 1 })
+  const diff = await ask<string>('GET', `/api/threads/${RETRY}/diff`)
+  expect(diff).toContain('+        let delay = self.ceiling;')
+  expect(diff).not.toContain('random_range')
+  const { entries } = await history(RETRY)
+  expect([entries[0].rewound, entries.at(-1)?.rewound]).toEqual([false, true])
+})
+
+test('Auto’s refusal waits for the person, and goes through once they allow it', async () => {
+  const { agent } = await ask<LiveState>('GET', `/api/threads/${BUMP}/live`)
+  expect(agent?.escalations).toHaveLength(1)
+  await ask('POST', `/api/threads/${BUMP}/agent/escalation`, { escalation: 1, allow: true, words: null })
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect((await history(BUMP)).entries.at(-1)?.text).toContain('Pushed to')
+})
+
 test('approving the merge request brings its change into the thread it was made for', async () => {
   const { mr } = await ask<MrDetails>('GET', `/api/mrs/${MR}`)
   expect(await ask<string>('GET', `/api/threads/${mr.target}/diff`)).toBe('')
   await ask('POST', `/api/mrs/${MR}/approve`, {})
   expect(await ask<string>('GET', `/api/threads/${mr.target}/diff`)).toContain('HashSet')
   expect((await threads()).find((thread) => thread.id === mr.fork)?.merged).toBe(true)
+  expect((await history(mr.target)).entries.at(-1)?.kind).toBe('merge')
 })
 
 test('what the demo leaves out answers with an error that says so', async () => {
-  const response = await fetch('/api/models')
+  const response = await fetch('/api/plugins/preview')
   expect(response.status).toBe(404)
   expect(((await response.json()) as { error: string }).error).toContain("isn't in the demo")
 })

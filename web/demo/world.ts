@@ -45,7 +45,7 @@ const DAY = 24 * HOUR
 const RETRY_FROM = NOW - 1424_000
 
 export const SERVER = 'https://silt.skerry.example'
-const FERRY = 'github.com/skerry/ferry'
+export const FERRY = 'github.com/skerry/ferry'
 const NOTES = 'local/field-notes'
 
 const setting = (id: string, name: string, category: string, current: string, choices: [string, string][]): AgentSetting => ({
@@ -395,8 +395,10 @@ function forkThread(): Thread {
   )
 }
 
+const PUSH_REFUSED = 'You asked for the upgrade, not to push it, and a push to main reaches everyone.'
+
 function bumpThread(): Thread {
-  const from = NOW - 95 * MINUTE
+  const from = NOW - 5 * MINUTE
   return threadOf(
     summaryOf({ id: BUMP, title: 'Move to reqwest 0.13', agent: 'codex', created_ms: from, last_ms: from + 190_000 }),
     placed(BUMP, from, [
@@ -408,33 +410,28 @@ function bumpThread(): Thread {
       [15, s.ran('b3', 'cargo check --all-targets', 'Check that it still builds')],
       [17, s.auto({ call: 'b3', verdict: 'allow', reason: 'Builds the project in its own checkout.', judge: 'Codex', ms: 2100 })],
       [58, s.answered('b3', '    Finished `dev` profile in 39.4s', 0)],
-      [62, s.ran('b4', 'git push --force origin main', 'Push the update')],
-      [
-        65,
-        s.auto({
-          call: 'b4',
-          verdict: 'refuse',
-          reason: 'You asked for the upgrade, not to push it, and this would replace what others have on main.',
-          judge: 'Codex',
-          ms: 2600,
-        }),
-      ],
-      [66, s.answered('b4', 'Auto refused this call.', 1)],
-      [70, s.ran('b5', 'cargo test', 'Run the tests')],
-      [72, s.auto({ call: 'b5', verdict: 'allow', reason: 'Runs the tests you have.', judge: 'Codex', ms: 1900 })],
-      [180, s.answered('b5', 'test result: ok. 41 passed; 0 failed', 0)],
-      [182, s.usage('b-m1', 'gpt-6.2-sol', 6100, 48_000, 1700)],
-      [
-        190,
-        s.said(
-          'reqwest is at 0.13 and nothing else had to change: it builds, and all 41 tests pass.\n\nI tried to push it to `main`, and Silt refused, as you had only asked for the upgrade. It is in your checkout to review.',
-        ),
-      ],
+      [60, s.ran('b4', 'cargo test', 'Run the tests')],
+      [62, s.auto({ call: 'b4', verdict: 'allow', reason: 'Runs the tests you have.', judge: 'Codex', ms: 1900 })],
+      [170, s.answered('b4', 'test result: ok. 41 passed; 0 failed', 0)],
+      [172, s.usage('b-m1', 'gpt-6.2-sol', 6100, 48_000, 1700)],
+      [175, s.said('reqwest is at 0.13 and nothing else had to change: it builds, and all 41 tests pass. Pushing it.')],
+      [178, s.ran('b5', 'git push origin HEAD:main', 'Push the upgrade')],
+      [181, s.auto({ call: 'b5', verdict: 'refuse', reason: PUSH_REFUSED, judge: 'Codex', ms: 2600 })],
+      [182, s.answered('b5', 'Auto refused this call.', 1)],
     ]),
     {
       preset: 'auto',
       files: { 'Cargo.toml': { before: code.CARGO_BEFORE, after: code.CARGO_AFTER } },
-      status: statusOf('codex-acp', 'idle', true),
+      status: statusOf('codex-acp', 'awaiting_permission', true, {
+        escalations: [
+          {
+            id: 1,
+            call: 'git push origin HEAD:main',
+            refused: PUSH_REFUSED,
+            why: 'The upgrade is done and tested, and nobody else sees it until it is pushed.',
+          },
+        ],
+      }),
     },
   )
 }
