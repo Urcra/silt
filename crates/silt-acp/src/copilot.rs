@@ -35,6 +35,9 @@ pub(crate) enum SessionEvent {
     SubagentStarted { agent: String, call: String },
     /// The subagent the tool call `call` started went idle, as `status`.
     SubagentEnded { call: String, status: &'static str },
+    /// The subagent `agent` went idle after a run a message woke it for,
+    /// which no other event ends.
+    SubagentIdle { agent: String },
     /// The shell `shell` ended; a detached one's notice has no exit code.
     ShellEnded { shell: String, code: Option<i64> },
     /// Nothing is under way in the session, attached work included.
@@ -60,8 +63,14 @@ pub(crate) fn session_event(params: &Value) -> Option<SessionEvent> {
         "subagent.failed" => Some(SessionEvent::SubagentEnded { call: text(data, "toolCallId")?, status: "failed" }),
         "system.notification" => {
             let kind = data.get("kind")?;
-            matches!(kind.get("type")?.as_str()?, "shell_completed" | "shell_detached_completed").then_some(())?;
-            Some(SessionEvent::ShellEnded { shell: text(kind, "shellId")?, code: kind.get("exitCode").and_then(Value::as_i64) })
+            match kind.get("type")?.as_str()? {
+                "shell_completed" | "shell_detached_completed" => Some(SessionEvent::ShellEnded {
+                    shell: text(kind, "shellId")?,
+                    code: kind.get("exitCode").and_then(Value::as_i64),
+                }),
+                "agent_idle" => Some(SessionEvent::SubagentIdle { agent: text(kind, "agentId")? }),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -116,7 +125,7 @@ mod tests {
             "kind": {"type": "shell_completed", "shellId": "1", "exitCode": 2, "description": "Run"}}});
         assert_eq!(session_event(&attached), Some(SessionEvent::ShellEnded { shell: "1".into(), code: Some(2) }));
         let idle = json!({"type": "system.notification", "data": {"kind": {"type": "agent_idle", "agentId": "960d1d26"}}});
-        assert_eq!(session_event(&idle), None);
+        assert_eq!(session_event(&idle), Some(SessionEvent::SubagentIdle { agent: "960d1d26".into() }));
         assert_eq!(session_event(&json!({"type": "assistant.turn_start", "data": {"turnId": "0"}})), None);
         let settled = json!({"sessionId": "s", "type": "session.idle", "data": {"mode": "interactive"}});
         assert_eq!(session_event(&settled), Some(SessionEvent::Idle));
