@@ -498,6 +498,9 @@ fn shell_exit_of(update: &SessionUpdate) -> Option<(String, Option<i64>)> {
 /// Copilot does: the subagents it starts and the shells it leaves running.
 #[derive(Debug, Default)]
 struct Following {
+    /// What each call announced is: its kind, and the shell its input
+    /// names, such as a read of one's output.
+    calls: HashMap<String, Call>,
     /// The call that started each detached shell, by the shell's id.
     detached: HashMap<String, String>,
     /// Shells whose end was told without an exit code, which a read of
@@ -508,6 +511,25 @@ struct Following {
     /// The calls of subagents that ended, which a message may wake, each
     /// with the call of the subagent that started it, if one did.
     idle: HashMap<String, Option<String>>,
+}
+
+#[derive(Debug)]
+struct Call {
+    kind: String,
+    shell: Option<String>,
+}
+
+impl Call {
+    /// Whether the call is a shell command of its own, whose output may say
+    /// it left one running: not a read of a file that quotes those words.
+    fn runs_shell(&self) -> bool {
+        self.kind == "execute"
+    }
+
+    /// Whether its output may tell how `shell` ended.
+    fn tells_of(&self, shell: &str) -> bool {
+        self.runs_shell() || self.shell.as_deref() == Some(shell)
+    }
 }
 
 #[derive(Debug)]
@@ -649,15 +671,25 @@ impl Following {
     /// or "<command with id: 0 stopped>" when it ends one. The news of its
     /// end is the call's that started it.
     fn follow_detached(&mut self, mut event: Event) -> Vec<Event> {
+        if let Event::Update(Update::ToolCall { id, kind, input, .. }) = &event {
+            let shell = input.as_ref().and_then(|input| input.get("shellId")?.as_str().map(str::to_owned));
+            self.calls.insert(id.clone(), Call { kind: kind.clone(), shell });
+        }
         let Event::Update(Update::ToolUpdate { id, status: Some(status), output: Some(output), task, .. }) = &mut event else {
             return vec![event];
         };
         if status != "completed" || task.is_some() {
             return vec![event];
         }
+        // A call announced as anything else, such as a file read, only
+        // quotes these words; one never announced is taken at its word.
+        let call = self.calls.remove(id.as_str());
+        let starts = call.as_ref().is_none_or(Call::runs_shell);
+        let tells = |shell: &String| call.as_ref().is_none_or(|call| call.tells_of(shell));
         if let Some(shell) = shell_id(output, "started in detached background with shellId: ")
             .or_else(|| shell_id(output, "<command started in background with shellId: "))
             .or_else(|| shell_id(output, "<command with shellId: ").filter(|_| output.contains(" moved to background")))
+            .filter(|_| starts)
         {
             self.unread.remove(&shell);
             self.detached.insert(shell.clone(), id.clone());
@@ -668,6 +700,7 @@ impl Following {
         // Ended by the agent: "<command with id: 0 stopped>".
         if let Some(shell) =
             shell_id(output, "<command with id: ").filter(|shell| output.contains(&format!("id: {shell} stopped>")))
+            && tells(&shell)
             && let Some(call) = self.detached.remove(&shell)
         {
             return vec![news(&call, &shell, "background", "stopped"), event];
@@ -679,6 +712,7 @@ impl Following {
             .or_else(|| {
                 shell_id(output, "<command with id: ").filter(|shell| output.contains(&format!("id: {shell} exited with")))
             })
+            .filter(|shell| tells(shell))
         else {
             return vec![event];
         };
@@ -961,6 +995,47 @@ mod tests {
         following.follow(None, completed("t5", "<command started in background with shellId: 29>"));
         let piped = following.follow(None, completed("r6", ":\n<command with id: 29 exited with exit code 141>"));
         assert_eq!(news(&piped[0]).map(|news| news.2), Some("failed".into()));
+    }
+
+    /// Copilot (1.0.126), as recorded: a file read whose text quotes the
+    /// words a shell left running is told by starts nothing, and a read of a
+    /// shell's output ends only the shell it reads.
+    #[test]
+    fn only_a_shell_s_own_calls_tell_of_shells() {
+        let mut following = Following::default();
+        let update = |json: Value| event_of(serde_json::from_value(json).expect("an update")).expect("an event");
+        let shell_news = |event: &Event| match event {
+            Event::Update(Update::ToolUpdate { id, task: Some(task), .. }) => {
+                Some((id.clone(), task.id.clone(), task.status.clone()))
+            }
+            _ => None,
+        };
+        let call = |following: &mut Following, id: &str, kind: &str, input: Value, output: &str| {
+            let (agent, announced) = update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": id, "kind": kind, "status": "pending", "rawInput": input}),
+            );
+            following.follow(agent, announced);
+            let (agent, done) = update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": output}}]}),
+            );
+            following.follow(agent, done)
+        };
+        let quoted =
+            "656. /// News of shells an agent left running: \"<command started in detached background with shellId: 0>\"";
+        let read = call(&mut following, "view-1", "read", json!({"path": "/w/v1.rs"}), quoted);
+        assert!(read.iter().all(|event| shell_news(event).is_none()), "a file's words: {read:?}");
+        let started = call(
+            &mut following,
+            "bash-1",
+            "execute",
+            json!({"command": "sleep 9"}),
+            "<command started in background with shellId: 7>",
+        );
+        assert_eq!(shell_news(&started[0]).map(|news| news.2), Some("running".into()));
+        let other = call(&mut following, "read-1", "read", json!({"shellId": "8"}), "<shellId: 7 completed with exit code 0>");
+        assert!(other.iter().all(|event| shell_news(event).is_none()), "it reads another shell");
+        let ended = call(&mut following, "read-2", "read", json!({"shellId": "7"}), "<shellId: 7 completed with exit code 0>");
+        assert_eq!(shell_news(&ended[0]), Some(("bash-1".into(), Some("7".into()), "completed".into())));
     }
 
     /// Copilot (1.0.104) running an explore subagent, as recorded: its tool
