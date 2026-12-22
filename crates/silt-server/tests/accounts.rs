@@ -19,7 +19,7 @@ use silt_proto::{
     OrgRole, OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PeopleChange, PeopleReply, PublishRequest, Published,
     PushRequest, SyncLowering, ThreadInfo, Visibility, VisibilityRequest,
 };
-use silt_server::config::{Oidc, SignupPolicy};
+use silt_server::config::{Oidc, SignupPolicy, Tailscale};
 use silt_server::{Admin, Config, Server};
 use silt_types::{ActorId, FamilyId, ThreadId};
 
@@ -952,4 +952,86 @@ async fn without_threads_a_server_takes_published_artifacts_and_agent_status_if_
         "her phone sees the agent, named"
     );
     assert!(listing(&base, &bob).await.running.is_empty(), "nobody else does");
+}
+
+#[tokio::test]
+async fn tailscale_serve_headers_sign_in_and_respect_signup_and_allowlist() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path(), |_| {
+        let mut config = Config::default();
+        config.auth.passwords = false;
+        config.auth.tailscale = Some(Tailscale { name: "Tailscale".into(), allow: vec!["@example.com".into()] });
+        config.signup.policy = SignupPolicy::Invite;
+        config
+    })
+    .await;
+    let http = browser();
+
+    // Login page offers Tailscale sign-in and omits password form.
+    let login_html = http.get(format!("{base}/login")).send().await.expect("gets").text().await.expect("text");
+    assert!(login_html.contains("/auth/tailscale/start"), "{login_html}");
+    assert!(login_html.contains("Continue with Tailscale"), "{login_html}");
+    assert!(!login_html.contains("name=\"password\""), "{login_html}");
+
+    // Missing header, tagged node, and disallowed domain are refused.
+    assert_eq!(http.get(format!("{base}/auth/tailscale/start")).send().await.expect("gets").status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        http.get(format!("{base}/auth/tailscale/start"))
+            .header("Tailscale-User-Login", "tagged-devices")
+            .send()
+            .await
+            .expect("gets")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(format!("{base}/auth/tailscale/start"))
+            .header("Tailscale-User-Login", "stranger@other.test")
+            .send()
+            .await
+            .expect("gets")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Allowed Tailscale user still respects invite-only signup policy until invited.
+    let no_invite = http
+        .get(format!("{base}/auth/tailscale/start"))
+        .header("Tailscale-User-Login", "ada@example.com")
+        .header("Tailscale-User-Name", "Ada Lovelace")
+        .send()
+        .await
+        .expect("gets");
+    assert_eq!(no_invite.status(), StatusCode::FORBIDDEN);
+    assert!(no_invite.text().await.expect("text").contains("needs an invite"));
+
+    // With an invite, first sign-in creates and links the account and sets a session cookie.
+    let admin = Admin::open(data.path()).await.expect("admin");
+    let invite = admin.invite(7).await.expect("invite");
+    let first = http
+        .get(format!("{base}/auth/tailscale/start?next=%2Fapp%2F&invite={invite}"))
+        .header("Tailscale-User-Login", "Ada@Example.com")
+        .header("Tailscale-User-Name", "Ada Lovelace")
+        .send()
+        .await
+        .expect("gets");
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(first.headers().get(LOCATION).and_then(|v| v.to_str().ok()), Some("/app/"));
+    let cookie = session_cookie(&first).expect("session cookie");
+    let home = http.get(format!("{base}/")).header(COOKIE, &cookie).send().await.expect("gets");
+    assert_eq!(home.status(), StatusCode::OK);
+    assert!(home.text().await.expect("text").contains("Signed in as <strong>ada</strong>"));
+    let users = admin.users().await.expect("users");
+    assert!(users.iter().any(|user| user.name == "ada" && user.email.as_deref() == Some("ada@example.com")));
+
+    // Subsequent sign-ins need no invite and reuse the same account.
+    let again = http
+        .get(format!("{base}/auth/tailscale/start?next=%2F"))
+        .header("Tailscale-User-Login", "ada@example.com")
+        .send()
+        .await
+        .expect("gets");
+    assert_eq!(again.status(), StatusCode::SEE_OTHER);
+    assert!(session_cookie(&again).is_some());
+    assert_eq!(admin.users().await.expect("users").len(), users.len(), "reused existing user");
 }

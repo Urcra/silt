@@ -654,12 +654,20 @@ impl Server {
     }
 
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        if self.config().auth.tailscale.is_some()
+            && listener.local_addr().is_ok_and(|addr| !addr.ip().to_canonical().is_loopback())
+        {
+            tracing::warn!(
+                listen = %self.config().listen,
+                "`[auth.tailscale]` only trusts `Tailscale-User-Login` headers from loopback; listen on 127.0.0.1 behind `tailscale serve`"
+            );
+        }
         if let Err(error) = self.purge_expired().await {
             tracing::warn!(%error, "could not purge the trash");
         }
         self.keep_trash_tidy();
         self.watch_devices();
-        axum::serve(listener, self.router()).await
+        axum::serve(listener, self.router().into_make_service_with_connect_info::<std::net::SocketAddr>()).await
     }
 }
 

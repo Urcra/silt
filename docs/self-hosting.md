@@ -137,6 +137,31 @@ Who may create an account on first sign-in is set under `[signup]`:
 
 Set `passwords = false` under `[auth]` to allow only the providers.
 
+### Running behind Tailscale Serve
+If your team already uses Tailscale, `tailscale serve` gives the server automatic Let's Encrypt HTTPS on `https://<machine>.<tailnet>.ts.net` with no separate reverse proxy, and can sign members in using their Tailscale identity (`Tailscale-User-Login` and `Tailscale-User-Name`):
+
+```sh server
+silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.tailnet.ts.net --take-threads
+sudo tailscale serve --bg 127.0.0.1:7450
+```
+
+Enable Tailscale sign-in in `server.toml` and restart the server:
+
+```toml
+[signup]
+policy = "open" # or "invite" / "domains"
+
+[auth]
+passwords = false
+
+[auth.tailscale]
+name = "Tailscale"
+# Optional: restrict to specific logins or email domains.
+allow = ["@example.com"]
+```
+
+Keep `listen` on `127.0.0.1:7450` (loopback): Silt only trusts `Tailscale-User-Login` headers arriving from loopback connections and rejects tagged devices (`tagged-devices`). People on your tailnet can then sign in at `https://silt.tailnet.ts.net/app/` or approve machines with `silt auth login --server https://silt.tailnet.ts.net` using **Continue with Tailscale**.
+
 ## Comments on pull requests
 For projects that turn it on with `silt project set --forge-comments on`, the server keeps one comment on each thread's open pull request ([Git, pull requests and the Agent SDK](guide/git-and-forges.md)). Give it a token for each forge in `server.toml` and restart it:
 

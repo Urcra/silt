@@ -2,11 +2,59 @@
 //! authorization code flow with `state` and PKCE, reading who signed in from
 //! the provider's user endpoint.
 
+use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest;
 
-use crate::config::{Config, ConfigError, secret};
+use crate::config::{Config, ConfigError, Tailscale, secret};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum TailscaleHeaderError {
+    #[error("Tailscale sign-in is only accepted over a local `tailscale serve` proxy.")]
+    NotLoopback,
+    #[error("No Tailscale identity header was received. Reach this server through `tailscale serve`.")]
+    MissingLogin,
+    #[error("Tagged Tailscale devices can't sign in as a person.")]
+    TaggedDevice,
+    #[error("Your Tailscale account isn't allowed to sign in to this server.")]
+    NotAllowed,
+}
+
+/// Reads the identity injected by `tailscale serve` (`Tailscale-User-Login` and
+/// optional `Tailscale-User-Name`), enforcing the `[auth.tailscale]` allowlist
+/// and rejecting tagged/service nodes.
+pub(crate) fn tailscale_identity(
+    headers: &HeaderMap,
+    config: &Tailscale,
+    from_loopback: bool,
+) -> Result<Identity, TailscaleHeaderError> {
+    if !from_loopback {
+        return Err(TailscaleHeaderError::NotLoopback);
+    }
+    let login = headers
+        .get("tailscale-user-login")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .ok_or(TailscaleHeaderError::MissingLogin)?;
+    if login.eq_ignore_ascii_case("tagged-devices") {
+        return Err(TailscaleHeaderError::TaggedDevice);
+    }
+    if !config.allows(login) {
+        return Err(TailscaleHeaderError::NotAllowed);
+    }
+    let display_name = headers
+        .get("tailscale-user-name")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .map(ToOwned::to_owned);
+    let subject = login.to_ascii_lowercase();
+    let email = subject.contains('@').then(|| subject.clone());
+    let short_login = subject.split('@').next().filter(|part| !part.is_empty()).unwrap_or(&subject).to_owned();
+    Ok(Identity { provider: "tailscale".into(), subject, login: short_login, display_name, email })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignInError {
@@ -228,5 +276,30 @@ mod tests {
         assert_eq!(base64url(b"fo"), "Zm8");
         assert_eq!(base64url(b"foo"), "Zm9v");
         assert_eq!(encode("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn tailscale_headers_require_loopback_non_tagged_and_allowlist() {
+        let cfg = Tailscale { name: "Tailscale".into(), allow: vec!["@example.com".into()] };
+        let mut headers = HeaderMap::new();
+        headers.insert("tailscale-user-login", "Ada@Example.com".parse().unwrap());
+        headers.insert("tailscale-user-name", "Ada Lovelace".parse().unwrap());
+
+        assert_eq!(tailscale_identity(&headers, &cfg, false), Err(TailscaleHeaderError::NotLoopback));
+        let id = tailscale_identity(&headers, &cfg, true).expect("valid");
+        assert_eq!(id.provider, "tailscale");
+        assert_eq!(id.subject, "ada@example.com");
+        assert_eq!(id.login, "ada");
+        assert_eq!(id.display_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(id.email.as_deref(), Some("ada@example.com"));
+
+        headers.insert("tailscale-user-login", "tagged-devices".parse().unwrap());
+        assert_eq!(tailscale_identity(&headers, &cfg, true), Err(TailscaleHeaderError::TaggedDevice));
+
+        headers.insert("tailscale-user-login", "bob@other.test".parse().unwrap());
+        assert_eq!(tailscale_identity(&headers, &cfg, true), Err(TailscaleHeaderError::NotAllowed));
+
+        headers.remove("tailscale-user-login");
+        assert_eq!(tailscale_identity(&headers, &cfg, true), Err(TailscaleHeaderError::MissingLogin));
     }
 }
