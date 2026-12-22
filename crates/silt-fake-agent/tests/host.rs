@@ -72,6 +72,7 @@ async fn a_session_streams_asks_permission_and_loads_again() {
         memory: None,
         instructions: None,
         deny_read: Vec::new(),
+        v1_only: false,
     };
     let (sender, mut events) = mpsc::unbounded_channel();
     let agent = start(options.clone(), sender);
@@ -139,6 +140,7 @@ fn options(dir: &std::path::Path, env: Vec<(String, String)>) -> Start {
         memory: None,
         instructions: None,
         deny_read: Vec::new(),
+        v1_only: false,
     }
 }
 
@@ -149,6 +151,23 @@ async fn an_agent_that_answers_v2_with_v1_is_spoken_to_in_v1() {
     let agent = start(options(dir.path(), Vec::new()), sender);
     assert!(matches!(next(&mut events).await, Event::Ready { reports_work: false, .. }));
     agent.send(Command::Stop);
+}
+
+#[tokio::test]
+async fn antigravity_is_asked_for_v1_as_its_answer_to_v2_is_v1s() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let echoes = || vec![("FAKE_ACP_ECHOES_VERSION".to_owned(), "1".to_owned())];
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let agent = start(options(dir.path(), echoes()).for_agent(silt_acp::registry::ANTIGRAVITY_AGENT), sender);
+    assert!(matches!(next(&mut events).await, Event::Ready { .. }));
+    agent.send(Command::Stop);
+
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let _agent = start(options(dir.path(), echoes()), sender);
+    assert!(
+        matches!(next(&mut events).await, Event::Failed(_)),
+        "asked for v2, it can't be read: were it fixed, Antigravity could have v2 back"
+    );
 }
 
 /// What an agent speaking v2 does over one prompt, up to its stop.

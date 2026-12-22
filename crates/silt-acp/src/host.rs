@@ -61,6 +61,8 @@ pub struct Start {
     /// Files Claude Code's tools are denied, such as the sign-in it keeps in
     /// Silt's sandbox (ADR 0215).
     pub deny_read: Vec<PathBuf>,
+    /// Ask for ACP v1 alone, for an agent whose answer to v2 isn't v2.
+    pub v1_only: bool,
 }
 
 impl Start {
@@ -77,8 +79,11 @@ impl Start {
     /// it is started at, which it would otherwise replace with its newest
     /// release (ADR 0142), and with the MCP servers on its command line, as
     /// it takes only HTTP servers from an ACP client in `session/new` and
-    /// drops a stdio one with a warning.
+    /// drops a stdio one with a warning. Antigravity's adapter is asked for
+    /// v1 alone: asked for v2, it says it speaks v2 and answers in v1's
+    /// shape, which v2 can't read.
     pub fn for_agent(mut self, agent: &str) -> Self {
+        self.v1_only = agent == crate::registry::ANTIGRAVITY_AGENT;
         if agent != crate::registry::COPILOT_AGENT {
             return self;
         }
@@ -715,19 +720,20 @@ async fn run(
     let mut transport: Option<ByteStreams<Outgoing, Incoming>> =
         Some(ByteStreams::new(Box::pin(stdin.compat_write()), Box::pin(stdout.compat())));
     let shared = Shared { start, events, commands: Arc::new(Mutex::new(Some(commands))) };
+    let v1_only = shared.start.v1_only;
     let (v1, v2) = (shared.clone(), shared);
-    let session = Client
-        .protocol_connector()
-        .with_v2(move || crate::v2::V2(v2.clone()))
-        .with_v1(move || crate::v1::V1(v1.clone()))
-        // Silt's v1 `initialize` says what its v2 one does, so an agent that
-        // answers with v1 goes on over the same connection; were it asked
-        // for another, nothing would answer it and the session would end.
-        .connect_to(move || {
-            transport.take().unwrap_or_else(|| {
-                ByteStreams::new(Box::pin(futures::io::sink()) as Outgoing, Box::pin(futures::io::empty()) as Incoming)
-            })
-        });
+    // Silt's v1 `initialize` says what its v2 one does, so an agent that
+    // answers with v1 goes on over the same connection; were it asked for
+    // another, nothing would answer it and the session would end.
+    let mut connector = Client.protocol_connector().with_v1(move || crate::v1::V1(v1.clone()));
+    if !v1_only {
+        connector = connector.with_v2(move || crate::v2::V2(v2.clone()));
+    }
+    let session = connector.connect_to(move || {
+        transport.take().unwrap_or_else(|| {
+            ByteStreams::new(Box::pin(futures::io::sink()) as Outgoing, Box::pin(futures::io::empty()) as Incoming)
+        })
+    });
     // The agent may die without closing the connection cleanly; its exit
     // ends the session either way.
     let (result, exited) = tokio::select! {
@@ -797,6 +803,7 @@ mod tests {
             memory: None,
             instructions: None,
             deny_read: Vec::new(),
+            v1_only: false,
         }
     }
 
