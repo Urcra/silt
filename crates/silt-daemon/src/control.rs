@@ -677,9 +677,11 @@ mod tests {
                 device: DeviceId(2),
                 name: "workstation".into(),
                 user: user.into(),
+                paused_ms: None,
             })
         };
         core.remotes = vec![sign_in(work, "alice"), sign_in("http://127.0.0.1:10", "ada")];
+        core.default_server = Some(work.into());
         assert_eq!(
             core.checked(work, command("bob", Capabilities::ALL, prompt())).err().as_deref(),
             Some("only alice runs things on this machine")
@@ -720,10 +722,12 @@ mod tests {
                 device: DeviceId(2),
                 name: "workstation".into(),
                 user: "alice".into(),
+                paused_ms: None,
             })
         };
         let (work, oss) = ("http://127.0.0.1:9", "http://127.0.0.1:10");
         core.remotes = vec![sign_in(work), sign_in(oss)];
+        core.default_server = Some(work.into());
         let family = silt_types::FamilyId(3);
         core.threads.insert(
             ThreadId(7),

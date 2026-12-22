@@ -151,7 +151,7 @@ impl Core {
         self.load_workspaces().await?;
         self.deleted = self.store.deleted_threads().await?.into_iter().collect();
         if self.side == Some(Side::Files) {
-            self.remotes = crate::remote::load_sign_ins(&self.data_dir).into_iter().map(crate::remote::Remote::new).collect();
+            self.load_servers();
         }
         let stored: HashMap<ThreadId, silt_store::ThreadRecord> =
             self.store.threads().await?.into_iter().map(|record| (record.id, record)).collect();

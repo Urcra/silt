@@ -244,7 +244,7 @@ impl Core {
     pub(crate) fn workspace_home(&self, workspace: &Workspace) -> Option<Home> {
         if self.workspaces.is_none() {
             // As before workspaces: the default server, or the first signed in to.
-            return self.default_remote().map(|remote| Home::Server(remote.config.url.clone()));
+            return self.default_server.clone().map(Home::Server);
         }
         Some(match &workspace.server {
             Some(binding) => Home::Server(binding.url.clone()),
@@ -371,7 +371,7 @@ impl Core {
         }
         for workspace in &workspaces.workspaces {
             if let Some(binding) = &workspace.server
-                && !self.remotes.iter().any(|remote| remote.config.url == binding.url)
+                && !self.signed_in_to(&binding.url)
             {
                 return Err(CoreError::Invalid(format!(
                     "not signed in to {url}; run `silt auth login --server {url}` first",

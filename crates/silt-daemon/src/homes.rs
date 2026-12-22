@@ -110,7 +110,7 @@ impl Core {
         let remote = match self.homes.get(&family) {
             Some(Home::Server(url)) => self.remotes.iter().find(|remote| remote.config.url == *url),
             Some(Home::Local) => None,
-            None => self.remotes.first(),
+            None => self.default_remote(),
         }?;
         // A project an org claims syncs with its server only, whatever home
         // its family had before the claim (ADR 0172).
@@ -139,9 +139,45 @@ impl Core {
         if self.threads.get(&thread).is_some_and(|record| self.homes.get(&record.family) == Some(&Home::Local)) {
             return Err(CoreError::Invalid(format!("thread {} stays on this machine only", thread.short())));
         }
-        self.remote_for(thread)
-            .cloned()
-            .ok_or_else(|| CoreError::Invalid("not connected to a server; use `silt auth login`".into()))
+        self.remote_for(thread).cloned().ok_or_else(|| self.no_server(self.server_url_for(thread).as_deref()))
+    }
+
+    /// The server a thread's family is homed at, paused or not.
+    pub(crate) fn server_url_for(&self, thread: ThreadId) -> Option<String> {
+        match self.homes.get(&self.threads.get(&thread)?.family) {
+            Some(Home::Server(url)) => Some(url.clone()),
+            Some(Home::Local) => None,
+            None => self.default_server.clone(),
+        }
+    }
+
+    /// Takes in the sign-ins as they are on disk: who to talk to, who's
+    /// paused, and the default (ADR 0237).
+    pub(crate) fn load_servers(&mut self) {
+        let servers = crate::remote::Servers::load(&self.data_dir);
+        self.remotes = servers.live;
+        self.paused = servers.paused;
+        self.default_server = servers.default;
+    }
+
+    /// Whether this machine is signed in to `url`, paused or not.
+    pub(crate) fn signed_in_to(&self, url: &str) -> bool {
+        self.remotes.iter().any(|remote| remote.config.url == url) || self.paused_at(url).is_some()
+    }
+
+    /// The sign-in to `url` when it's paused.
+    pub(crate) fn paused_at(&self, url: &str) -> Option<&crate::remote::RemoteConfig> {
+        self.paused.iter().find(|paused| paused.url == url)
+    }
+
+    /// Why there's no server to ask: `url` paused, or no sign-in.
+    pub(crate) fn no_server(&self, url: Option<&str>) -> CoreError {
+        match url {
+            Some(url) if self.paused_at(url).is_some() => CoreError::Invalid(format!(
+                "{url} is paused; resume it in Settings › Devices and sync, or with `silt auth resume`"
+            )),
+            _ => CoreError::Invalid("not connected to a server; use `silt auth login`".into()),
+        }
     }
 
     /// Whether the thread syncs with the server at `url`.
@@ -149,9 +185,11 @@ impl Core {
         self.remote_for(thread).is_some_and(|remote| remote.config.url == url)
     }
 
-    /// The first server signed in to, where new projects' threads go.
+    /// The first server signed in to, where new projects' threads go; none
+    /// while it's paused, rather than the next one.
     pub(crate) fn default_remote(&self) -> Option<&Remote> {
-        self.remotes.first()
+        let default = self.default_server.as_deref()?;
+        self.remotes.iter().find(|remote| remote.config.url == default)
     }
 
     /// The server what belongs to no thread is asked of: the one the request
@@ -171,7 +209,7 @@ impl Core {
             None => self.remotes.clone(),
         };
         if remotes.is_empty() {
-            return Err(CoreError::Invalid("not connected to a server; use `silt auth login`".into()));
+            return Err(self.no_server(self.asked_server.as_deref().or(self.default_server.as_deref())));
         }
         Ok(remotes)
     }
@@ -239,11 +277,18 @@ impl Core {
     /// The server a project's new threads sync with, for what needs one.
     pub(crate) fn server_for_project(&self, repo: &str) -> Result<Remote, CoreError> {
         match self.new_home(repo) {
-            Some(Home::Server(url)) => self.remotes.iter().find(|remote| remote.config.url == url).cloned(),
+            Some(Home::Server(url)) => {
+                return self
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.config.url == url)
+                    .cloned()
+                    .ok_or_else(|| self.no_server(Some(&url)));
+            }
             Some(Home::Local) => return Err(CoreError::Invalid(format!("project {repo} stays on this machine only"))),
             None => None,
         }
-        .ok_or_else(|| CoreError::Invalid("not connected to a server; use `silt auth login`".into()))
+        .ok_or_else(|| self.no_server(None))
     }
 
     /// Sets where the project's new threads go: a server signed in to, or
@@ -264,7 +309,7 @@ impl Core {
                     "{repo} is claimed by {server} ({claim}), so its threads sync there or stay on this machine"
                 )));
             }
-            if !self.remotes.iter().any(|remote| remote.config.url == url) {
+            if !self.signed_in_to(url) {
                 return Err(CoreError::Invalid(format!("not signed in to {url}; run `silt auth login --server {url}` first")));
             }
             Home::Server(url.to_owned())
@@ -340,6 +385,7 @@ mod tests {
             device: DeviceId(1),
             name: String::new(),
             user: String::new(),
+            paused_ms: None,
         };
         Remote::new(config)
     }
@@ -351,6 +397,7 @@ mod tests {
         let (events, _inbox) = mpsc::unbounded_channel();
         let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
         core.remotes = vec![signed_in("https://a.example"), signed_in("https://b.example")];
+        core.default_server = Some("https://a.example".into());
         for (thread, family) in [(1, 1), (2, 1), (3, 2), (4, 3)] {
             let record = ThreadRecord {
                 id: ThreadId(thread),
@@ -377,5 +424,41 @@ mod tests {
         assert!(!all.contains_key(&FamilyId(3)));
         let homed = core.homed_threads("https://b.example");
         assert_eq!(homed, [ThreadId(3)].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn a_paused_default_keeps_new_threads_from_another_server() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        for url in ["https://a.example", "https://b.example"] {
+            crate::remote::keep_sign_in(data.path(), &signed_in(url).config).expect("signs in");
+        }
+        crate::remote::set_paused(data.path(), "https://a.example", Some(5)).expect("pauses");
+        core.load_servers();
+        assert_eq!(core.remotes.iter().map(|remote| remote.config.url.as_str()).collect::<Vec<_>>(), ["https://b.example"]);
+        assert!(core.signed_in_to("https://a.example"), "a paused server is still signed in to");
+        assert!(core.default_remote().is_none(), "the default is paused, not replaced by the next");
+        assert!(core.remote_of(FamilyId(1)).is_none(), "a family with no home yet waits for it");
+        core.homes.insert(FamilyId(2), Home::Server("https://b.example".into()));
+        assert_eq!(core.remote_of(FamilyId(2)).map(|remote| remote.config.url.as_str()), Some("https://b.example"));
+        core.threads.insert(
+            ThreadId(1),
+            ThreadRecord {
+                id: ThreadId(1),
+                family: FamilyId(1),
+                repo_root: Default::default(),
+                repo: "example.com/repo".into(),
+                created_ms: 1,
+                owner: String::new(),
+            },
+        );
+        let why = core.server_for(ThreadId(1)).map(|_| ()).expect_err("its server is paused").to_string();
+        assert!(why.contains("https://a.example is paused"), "{why}");
+
+        crate::remote::set_paused(data.path(), "https://a.example", None).expect("resumes");
+        core.load_servers();
+        assert_eq!(core.remote_of(FamilyId(1)).map(|remote| remote.config.url.as_str()), Some("https://a.example"));
     }
 }

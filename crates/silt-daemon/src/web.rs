@@ -345,6 +345,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/org/sync/preview", post(sync_lowering))
         .route("/api/org/people", get(people).post(people_change))
         .route("/api/org/leave", post(leave_org))
+        .route("/api/servers/pause", post(pause_server))
         .route("/api/threads/{id}/artifacts/{artifact}/publish-to-server", post(publish_to_server))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
@@ -3176,6 +3177,12 @@ struct LeaveOrg {
 }
 
 #[derive(Deserialize)]
+struct PauseServer {
+    server: String,
+    paused: bool,
+}
+
+#[derive(Deserialize)]
 struct PublishVersion {
     #[serde(default)]
     version: Option<u32>,
@@ -3191,6 +3198,10 @@ async fn publish_to_server(
 
 async fn leave_org(State(web): State<Web>, Json(leave): Json<LeaveOrg>) -> HttpResponse {
     ask(&web, Request::LeaveOrg { server: Some(leave.server) }).await
+}
+
+async fn pause_server(State(web): State<Web>, Json(pause): Json<PauseServer>) -> HttpResponse {
+    ask(&web, Request::PauseServer { server: pause.server, paused: pause.paused }).await
 }
 
 async fn people(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {

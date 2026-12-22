@@ -485,3 +485,22 @@ test('an agent asks for a folder on a card, and goes on with it once approved (A
   await expect(folders).toHaveCount(0)
   await stopAgent(page)
 })
+
+test('a server is paused and resumed in Settings › Devices and sync, keeping the sign-in (ADR 0237)', async ({ page }) => {
+  const { origin, hash } = new URL(fixture.ada)
+  await page.goto(`${origin}/settings/devices${hash}`)
+  const sync = page.getByRole('region', { name: 'Sync' })
+  const oss = sync.getByRole('listitem').filter({ hasText: host(fixture.oss) })
+  await expect(oss).toContainText('syncing')
+  await oss.getByRole('button', { name: `Pause ${host(fixture.oss)}` }).click()
+  await expect(oss).toContainText(/paused just now/)
+  await expect(oss).toContainText('Silt sends it nothing and asks it nothing.')
+  await shoot(page, '9-server-paused')
+  await page.reload()
+  await expect(oss.getByRole('button', { name: `Resume ${host(fixture.oss)}` })).toBeVisible()
+  await expect(page.getByText(/· 1 paused ·/)).toBeVisible()
+
+  await oss.getByRole('button', { name: `Resume ${host(fixture.oss)}` }).click()
+  await expect(oss.getByRole('button', { name: `Pause ${host(fixture.oss)}` })).toBeVisible()
+  await expect(oss).not.toContainText('paused')
+})

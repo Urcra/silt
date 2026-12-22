@@ -33,9 +33,19 @@ Its new threads never sync. `silt log` says "this machine only", and sharing the
 
 A project without a remote, whether a repository with none or a folder without git, is kept on this machine from the start. Run `silt project home <url>` in it to give it a server.
 
+## Pausing a server
+A server that's down for a while, or runs an older Silt than this machine, can be paused rather than signed out of. Pause it under Settings › Devices and sync, where each server says how its sync goes, or in a terminal:
+
+```sh
+silt auth pause --server https://silt.work.example
+silt auth resume --server https://silt.work.example
+```
+
+While it's paused, Silt sends it nothing and asks it nothing: no sync, inbox, org or project settings. The sign-in is kept, so resuming needs no new sign-in. Its threads keep recording on this machine and catch up once you resume it. New threads of its projects wait here too: they never go to another server instead. An org's rules keep applying while its server is paused, as they were last fetched.
+
 ## In the web UI
 The workspace switcher at the top of the sidebar picks what you see: all workspaces, or one of them, such as Default or a server's org's.
 
 The sidebar, Needs you and the graph follow it, and Settings' Org and Devices are its server's. The inbox, search and Settings' Projects gather what every server has.
 
-To sign out of one server, run `silt auth logout --server <url>`.
+To sign out of one server, run `silt auth logout --server <url>`; to stop syncing with it for a while, pause it instead.

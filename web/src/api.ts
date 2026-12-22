@@ -884,6 +884,8 @@ export const api = {
   orgChange: (change: OrgChange) => request<string>('POST', `/api/org/change${onServer(askedServer())}`, change),
   people: () => request<OrgPeople>('GET', `/api/org/people${onServer(askedServer())}`),
   leaveOrg: (server: string) => request<string>('POST', '/api/org/leave', { server }),
+  /** Stops syncing with `server`, keeping the sign-in, or resumes it (ADR 0237). */
+  pauseServer: (server: string, paused: boolean) => request<string>('POST', '/api/servers/pause', { server, paused }),
   publishToServer: (id: string, artifact: string, version: number | null) =>
     request<Published>('POST', `${thread(id)}/artifacts/${encodeURIComponent(artifact)}/publish-to-server`, { version }),
   peopleChange: (change: PeopleChange) => request<PeopleReply>('POST', `/api/org/people${onServer(askedServer())}`, change),

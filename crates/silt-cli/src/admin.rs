@@ -358,9 +358,33 @@ pub fn auth_login(options: LoginOptions) -> Result<(), Exn<CliError>> {
 }
 
 fn remote_client() -> Result<Remote, Exn<CliError>> {
-    remote::load_config(&paths::data_dir())
-        .map(Remote::new)
-        .ok_or_else(|| fail("not signed in to a server; use `silt auth login --server <url>`"))
+    let config = remote::load_config(&paths::data_dir())
+        .ok_or_else(|| fail("not signed in to a server; use `silt auth login --server <url>`"))?;
+    if config.paused_ms.is_some() {
+        return Err(fail(format!("{} is paused; `silt auth resume` syncs with it again", config.url)));
+    }
+    Ok(Remote::new(config))
+}
+
+/// Pauses `server`, or the default server, keeping the sign-in; or resumes
+/// it (ADR 0237).
+pub fn auth_pause(server: Option<String>, paused: bool) -> Result<(), Exn<CliError>> {
+    let data_dir = paths::data_dir();
+    let url = match server {
+        Some(url) => url.trim_end_matches('/').to_owned(),
+        None => remote::load_config(&data_dir)
+            .map(|config| config.url)
+            .ok_or_else(|| fail("not signed in to a server; use `silt auth login --server <url>`"))?,
+    };
+    if is_running() {
+        let said: String = call(&silt_daemon::protocol::Request::PauseServer { server: url, paused })?;
+        println!("{said}");
+        return Ok(());
+    }
+    let at = paused.then(crate::update::now_ms);
+    let config = remote::set_paused(&data_dir, &url, at).map_err(|error| fail(error.to_string()))?;
+    println!("{} {}", if paused { "paused" } else { "resumed" }, config.url);
+    Ok(())
 }
 
 /// Signs out of `server`, or of the default server.

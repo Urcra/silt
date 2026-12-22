@@ -24,6 +24,10 @@ pub struct RemoteConfig {
     /// The user this device belongs to on the server.
     #[serde(default)]
     pub user: String,
+    /// When the person paused it: Silt neither sends it anything nor asks
+    /// it anything until they resume it, and keeps the sign-in (ADR 0237).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_ms: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +46,8 @@ pub enum RemoteError {
     Stopped,
     #[error("could not save the server settings")]
     Io(#[from] io::Error),
+    #[error("not signed in to {0}; `silt auth status` lists the servers signed in to")]
+    NotSignedIn(String),
     #[error("invalid server settings")]
     Json(#[from] serde_json::Error),
 }
@@ -74,6 +80,41 @@ pub fn load_sign_ins(data_dir: &Path) -> Vec<RemoteConfig> {
 /// The default sign-in.
 pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
     load_sign_ins(data_dir).into_iter().next()
+}
+
+/// The sign-ins as the daemon holds them: the servers it talks to, the ones
+/// paused, and the default, which new projects' threads go to even while
+/// it's paused, so they never fall through to another server (ADR 0237).
+#[derive(Debug, Clone, Default)]
+pub struct Servers {
+    pub live: Vec<Remote>,
+    pub paused: Vec<RemoteConfig>,
+    pub default: Option<String>,
+}
+
+impl Servers {
+    pub fn load(data_dir: &Path) -> Self {
+        let sign_ins = load_sign_ins(data_dir);
+        let default = sign_ins.first().map(|first| first.url.clone());
+        let (paused, live): (Vec<_>, Vec<_>) = sign_ins.into_iter().partition(|sign_in| sign_in.paused_ms.is_some());
+        Self { live: live.into_iter().map(Remote::new).collect(), paused, default }
+    }
+}
+
+/// Pauses the sign-in to `url` at `paused_ms`, or resumes it with `None`;
+/// the sign-in, or an error when there's none to it.
+pub fn set_paused(data_dir: &Path, url: &str, paused_ms: Option<i64>) -> Result<RemoteConfig, RemoteError> {
+    let mut sign_ins = load_sign_ins(data_dir);
+    let url = url.trim_end_matches('/');
+    let Some(kept) = sign_ins.iter_mut().find(|kept| kept.url == url) else {
+        return Err(RemoteError::NotSignedIn(url.to_owned()));
+    };
+    if kept.paused_ms.is_some() != paused_ms.is_some() {
+        kept.paused_ms = paused_ms;
+    }
+    let kept = kept.clone();
+    save_sign_ins(data_dir, &sign_ins)?;
+    Ok(kept)
 }
 
 /// Fetches the org policy and claims of `config`'s server and keeps them,
@@ -134,7 +175,14 @@ struct LegacyConfig {
 
 impl From<LegacyConfig> for RemoteConfig {
     fn from(legacy: LegacyConfig) -> Self {
-        Self { url: legacy.url, token: legacy.token, device: DeviceId(legacy.device), name: legacy.name, user: legacy.user }
+        Self {
+            url: legacy.url,
+            token: legacy.token,
+            device: DeviceId(legacy.device),
+            name: legacy.name,
+            user: legacy.user,
+            paused_ms: None,
+        }
     }
 }
 
@@ -159,6 +207,7 @@ fn signed_in(url: &str, name: &str, reply: LoginReply) -> RemoteConfig {
         device: reply.device,
         name: name.to_owned(),
         user: reply.user,
+        paused_ms: None,
     }
 }
 
@@ -831,6 +880,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pause_is_kept_with_the_sign_in_and_lifted_by_resuming() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for url in ["https://a.example", "https://b.example"] {
+            keep_sign_in(dir.path(), &sign_in(url, "t")).expect("signs in");
+        }
+        let paused = set_paused(dir.path(), "https://b.example/", Some(7)).expect("pauses");
+        assert_eq!(paused.paused_ms, Some(7));
+        assert_eq!(
+            set_paused(dir.path(), "https://b.example", Some(9)).expect("again").paused_ms,
+            Some(7),
+            "paused since the first"
+        );
+        let servers = Servers::load(dir.path());
+        assert_eq!(servers.live.iter().map(|remote| remote.config.url.as_str()).collect::<Vec<_>>(), ["https://a.example"]);
+        assert_eq!(servers.paused.iter().map(|config| config.url.as_str()).collect::<Vec<_>>(), ["https://b.example"]);
+        assert_eq!(servers.default.as_deref(), Some("https://a.example"));
+        assert!(matches!(set_paused(dir.path(), "https://c.example", None), Err(RemoteError::NotSignedIn(_))));
+
+        set_paused(dir.path(), "https://b.example", None).expect("resumes");
+        assert!(Servers::load(dir.path()).paused.is_empty());
+        assert!(!fs::read_to_string(sign_ins_path(dir.path())).expect("reads").contains("paused_ms"), "nothing left of it");
+    }
+
+    #[test]
     fn settings_saved_with_a_numeric_device_still_load() {
         let dir = tempfile::tempdir().expect("temp dir");
         let device = u128::MAX - 5;
@@ -844,7 +917,14 @@ mod tests {
     }
 
     fn sign_in(url: &str, token: &str) -> RemoteConfig {
-        RemoteConfig { url: url.into(), token: token.into(), device: DeviceId(1), name: "laptop".into(), user: "ada".into() }
+        RemoteConfig {
+            url: url.into(),
+            token: token.into(),
+            device: DeviceId(1),
+            name: "laptop".into(),
+            user: "ada".into(),
+            paused_ms: None,
+        }
     }
 
     #[test]

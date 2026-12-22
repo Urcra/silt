@@ -695,6 +695,19 @@ enum AuthCommand {
         #[arg(long)]
         server: Option<String>,
     },
+    /// Stop syncing with a server until it's resumed, keeping the sign-in:
+    /// its threads keep recording here and catch up once it's resumed
+    Pause {
+        /// The server to pause; defaults to the first signed in to
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Sync with a paused server again
+    Resume {
+        /// The server to resume; defaults to the first signed in to
+        #[arg(long)]
+        server: Option<String>,
+    },
     /// Show which servers this machine syncs with
     Status,
 }
@@ -1443,6 +1456,8 @@ fn run() -> Result<(), Exn<CliError>> {
                 admin::auth_login(admin::LoginOptions { server, code, user, password_stdin, name, no_browser })
             }
             AuthCommand::Logout { server } => admin::auth_logout(server),
+            AuthCommand::Pause { server } => admin::auth_pause(server, true),
+            AuthCommand::Resume { server } => admin::auth_pause(server, false),
             AuthCommand::Status => commands::auth_status(),
         },
         Command::Thread { command } => match command {

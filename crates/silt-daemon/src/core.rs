@@ -398,8 +398,14 @@ pub struct Core {
     /// sync: taken only when nothing else is queued (#745).
     pub(crate) background: Views,
     pub(crate) data_dir: PathBuf,
-    /// The servers this machine is signed in to, the default first (ADR 0032).
+    /// The servers this machine is signed in to and talks to, the default
+    /// first (ADR 0032); those paused are kept apart, so nothing reaches
+    /// them (ADR 0237).
     pub(crate) remotes: Vec<Remote>,
+    pub(crate) paused: Vec<remote::RemoteConfig>,
+    /// The first server signed in to, paused or not: new projects' threads
+    /// go there.
+    pub(crate) default_server: Option<String>,
     /// Where families given a home sync; see [`Core::remote_of`].
     pub(crate) homes: HashMap<FamilyId, Home>,
     /// Where each project's new families go, by repository.
@@ -1172,7 +1178,9 @@ impl Core {
             account_sign_ins: HashMap::new(),
             events,
             data_dir: data_dir.to_owned(),
-            remotes: remote::load_sign_ins(data_dir).into_iter().map(Remote::new).collect(),
+            remotes: Vec::new(),
+            paused: Vec::new(),
+            default_server: None,
             homes: HashMap::new(),
             project_homes: HashMap::new(),
             workspaces: None,
@@ -1293,6 +1301,7 @@ impl Core {
             large_scan_dismissed: None,
             large_scan_limits: crate::large_scan::Limits::from_env(),
         };
+        core.load_servers();
         for thread in core.store.threads().await? {
             core.threads.insert(thread.id, thread);
         }
@@ -1342,21 +1351,73 @@ impl Core {
         }
     }
 
+    /// Reads the sign-ins again, as after `silt auth login`, and starts each
+    /// family's sync over with the servers it now has.
+    pub(crate) async fn reload_servers(&mut self) {
+        self.load_servers();
+        let fresh = redactor(&self.data_dir);
+        let secrets = fresh.secrets().to_vec();
+        self.redactor = self.redactor.clone().with(secrets.iter().cloned());
+        self.learn_secrets(secrets);
+        for family in self.syncs.keys().copied().collect::<Vec<_>>() {
+            *self.sync_epochs.entry(family).or_default() += 1;
+        }
+        self.syncs.clear();
+        for family in self.families.ids() {
+            let state = self.store.sync_state(family).await.unwrap_or_default();
+            let sync = ClientSync::new(state.generation, state.pushed, state.pulled, state.last_pulled, state.view);
+            self.replace_sync(family, sync);
+        }
+        self.drive_sync();
+        // The daemon's other side reads who is signed in again too.
+        self.store.records_changed();
+    }
+
+    /// Pauses `server`, keeping the sign-in, or resumes it (ADR 0237).
+    pub(crate) async fn pause_server(&mut self, server: &str, paused: bool) -> Result<String, CoreError> {
+        let config = remote::set_paused(&self.data_dir, server, paused.then(now_ms))
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        self.sync_errors.remove(&config.url);
+        self.last_listings.remove(&config.url);
+        self.reload_servers().await;
+        self.announce(crate::protocol::BusEvent::Threads);
+        Ok(if paused {
+            format!("paused {}; its threads keep recording here and sync once it's resumed", config.url)
+        } else {
+            format!("resumed {}", config.url)
+        })
+    }
+
     /// What `silt status` and the page's status read: the servers signed
     /// in to, how syncing goes, and what was recovered.
     pub(crate) fn status_view(&self) -> crate::protocol::DaemonStatus {
+        let mut sign_ins: Vec<&remote::RemoteConfig> =
+            self.remotes.iter().map(|remote| &remote.config).chain(self.paused.iter()).collect();
+        // The default first, as it was signed in to first, paused or not.
+        sign_ins.sort_by_key(|config| Some(&config.url) != self.default_server.as_ref());
+        let default = sign_ins.first().filter(|config| Some(&config.url) == self.default_server.as_ref()).copied();
+        let mut homed: HashMap<&str, usize> = HashMap::new();
+        for thread in self.threads.keys() {
+            if let Some(url) = self.server_url_for(*thread)
+                && let Some(config) = sign_ins.iter().find(|config| config.url == url)
+            {
+                *homed.entry(config.url.as_str()).or_default() += 1;
+            }
+        }
         crate::protocol::DaemonStatus {
-            server: self.default_remote().map(|remote| remote.config.url.clone()),
-            device: self.default_remote().map(|remote| remote.config.device.to_string()),
-            servers: self
-                .remotes
+            server: default.map(|config| config.url.clone()),
+            device: default.map(|config| config.device.to_string()),
+            servers: sign_ins
                 .iter()
-                .map(|remote| silt_proto::view::SignIn {
-                    url: remote.config.url.clone(),
-                    user: remote.config.user.clone(),
-                    device: remote.config.device.to_string(),
-                    name: remote.config.name.clone(),
-                    sync_error: self.sync_errors.get(&remote.config.url).cloned(),
+                .map(|config| silt_proto::view::SignIn {
+                    url: config.url.clone(),
+                    user: config.user.clone(),
+                    device: config.device.to_string(),
+                    name: config.name.clone(),
+                    // What failed before the pause says nothing of it now.
+                    sync_error: config.paused_ms.is_none().then(|| self.sync_errors.get(&config.url).cloned()).flatten(),
+                    paused_ms: config.paused_ms,
+                    threads: homed.get(config.url.as_str()).copied().unwrap_or(0),
                 })
                 .collect(),
             sync_error: self.default_remote().and_then(|remote| self.sync_errors.get(&remote.config.url).cloned()),
@@ -1399,7 +1460,11 @@ impl Core {
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
             if !self.remotes.iter().any(|remote| remote.config.url == server) {
-                let _ = reply.send(Response::error(format!("this machine isn't signed in to {server}")));
+                let why = match self.paused_at(&server) {
+                    Some(_) => self.no_server(Some(&server)).to_string(),
+                    None => format!("this machine isn't signed in to {server}"),
+                };
+                let _ = reply.send(Response::error(why));
                 return;
             }
             self.asked_server = Some(server);
@@ -2280,23 +2345,7 @@ impl Core {
             }
             Request::Search { query, limit, filters } => return self.search(query, limit, filters, reply),
             Request::Reload => {
-                self.remotes = remote::load_sign_ins(&self.data_dir).into_iter().map(Remote::new).collect();
-                let fresh = redactor(&self.data_dir);
-                let secrets = fresh.secrets().to_vec();
-                self.redactor = self.redactor.clone().with(secrets.iter().cloned());
-                self.learn_secrets(secrets);
-                for family in self.syncs.keys().copied().collect::<Vec<_>>() {
-                    *self.sync_epochs.entry(family).or_default() += 1;
-                }
-                self.syncs.clear();
-                for family in self.families.ids() {
-                    let state = self.store.sync_state(family).await.unwrap_or_default();
-                    let sync = ClientSync::new(state.generation, state.pushed, state.pulled, state.last_pulled, state.view);
-                    self.replace_sync(family, sync);
-                }
-                self.drive_sync();
-                // The daemon's other side reads who is signed in again too.
-                self.store.records_changed();
+                self.reload_servers().await;
                 Response::ok("reloaded")
             }
             Request::Status => Response::ok(self.status_view()),
@@ -2527,6 +2576,7 @@ impl Core {
                 return answer_later(reply, self.publish_to_server(&thread, &artifact, version));
             }
             Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
+            Request::PauseServer { server, paused } => to_response(self.pause_server(&server, paused).await),
             Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
             Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
                 let outcome = match self.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await {
