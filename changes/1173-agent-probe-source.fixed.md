@@ -1,0 +1,1 @@
+- The New-thread picker shows each agent's models and settings as Silt runs it: Claude Code and Codex are asked through the CLI Silt drives, not their ACP adapter, and an agent is asked again as soon as its CLI is updated or it runs another way, rather than a day later. The picker updates when the answer comes ([Agents](docs/guide/agents.md)).

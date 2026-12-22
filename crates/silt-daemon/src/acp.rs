@@ -55,6 +55,9 @@ pub(crate) struct AcpRun {
     pub(crate) info: AgentInfo,
     /// The account it runs on (ADR 0230).
     pub(crate) account: silt_workspace::AccountName,
+    /// How it was started ([`Launch::source`]), which what it offers is
+    /// kept with; empty until it is.
+    source: String,
     /// What it said since its last tool call: at its turn's end, its last
     /// message, which an asked agent reports back (ADR 0120).
     pub(crate) last_said: String,
@@ -423,7 +426,9 @@ impl AcpRun {
 /// What a running agent reports, tagged with its run so a stopped one's
 /// late events are ignored.
 pub enum AcpEvent {
-    Started(Result<AgentHandle, String>),
+    /// The agent's handle and how it was started ([`Launch::source`]), or
+    /// why it couldn't be.
+    Started(Result<(AgentHandle, String), String>),
     CopilotSignIn {
         saved: bool,
         failed: bool,
@@ -688,6 +693,7 @@ impl Core {
             presents_plans: false,
             commands: Vec::new(),
             sign_in: Vec::new(),
+            source: String::new(),
         }
     }
 
@@ -725,25 +731,26 @@ impl Core {
         let mut seen = read_seen(&self.data_dir);
         let now = now_ms();
         let installed = agents_here(&self.data_dir);
-        // What each offers as last seen here, else as Silt knows it; one not asked lately is asked again, behind the answer.
+        // What each offers as last seen here, else as Silt knows it; one not asked lately, or started another way since, is asked again, behind the answer.
         let asking = std::env::var_os("SILT_ASK_AGENTS").is_none_or(|value| value != "0");
         while self.probes.try_join_next().is_some() {}
-        // One that didn't answer isn't asked again before then either, rather than on every look.
-        let to_ask: Vec<&AgentInfo> = installed
+        let programs = asking.then(programs_here);
+        let to_ask: Vec<(&AgentInfo, Launch, String)> = installed
             .iter()
-            .filter(|agent| {
-                agent.id != registry::LOCAL_AGENT
-                    && asking
-                    && seen.get(&agent.id).is_none_or(|seen| now - seen.seen_ms > ASK_AGAIN_MS)
-                    && self.asked.get(&agent.id).is_none_or(|asked| now - asked > ASK_AGAIN_MS)
+            .filter(|agent| agent.id != registry::LOCAL_AGENT)
+            .filter_map(|agent| {
+                let programs = programs.as_ref()?;
+                let launch = Launch::of(agent, &self.data_dir);
+                let source = launch.source(agent, programs);
+                ask_now(seen.get(&agent.id), &source, self.asked.get(&agent.id), now).then_some((agent, launch, source))
             })
             .collect();
         let round = std::sync::Arc::new(std::sync::Mutex::new(lifecycle::Round::new(to_ask.len(), Instant::now())));
-        for agent in to_ask {
-            self.asked.insert(agent.id.clone(), now);
+        for (agent, launch, source) in to_ask {
+            self.asked.insert(agent.id.clone(), (now, source.clone()));
             let (events, info, data_dir, ending) =
                 (self.events.clone(), agent.clone(), self.data_dir.clone(), self.ending.subscribe());
-            self.probes.spawn(probe_agent(events, info, data_dir, ending, round.clone()));
+            self.probes.spawn(probe_agent(events, info, (launch, source), data_dir, ending, round.clone()));
         }
         AgentChoices {
             agents: installed
@@ -761,6 +768,7 @@ impl Core {
                             presents_plans: false,
                             commands: Vec::new(),
                             sign_in: Vec::new(),
+                            source: String::new(),
                         })
                     });
                     if silt_workspace::agent_key(&agent.id).as_str() == "claude" {
@@ -792,7 +800,7 @@ impl Core {
 
     /// Keeps what an agent said it offers when asked, and tells the web UI.
     pub(crate) fn agent_probed(&mut self, agent: String, offered: Option<Offered>) {
-        let Some(Offered { modes, settings, accepts }) = offered else {
+        let Some(Offered { modes, settings, accepts, source }) = offered else {
             return;
         };
         let seen = Seen {
@@ -803,6 +811,7 @@ impl Core {
             presents_plans: false,
             commands: Vec::new(),
             sign_in: Vec::new(),
+            source,
         };
         self.keep_seen(agent, seen);
         self.announce(crate::protocol::BusEvent::Agents);
@@ -843,6 +852,7 @@ impl Core {
             presents_plans: run.presents_plans,
             commands: run.commands.iter().map(Into::into).collect(),
             sign_in: Vec::new(),
+            source: run.source.clone(),
         };
         // An account's plan may offer other models than another's (ADR 0230).
         self.keep_seen(seen_key(&run.info.id, &run.account), seen);
@@ -1141,6 +1151,7 @@ impl Core {
                 run,
                 info,
                 account,
+                source: String::new(),
                 last_said: String::new(),
                 sandbox: kept,
                 copilot: None,
@@ -2398,7 +2409,7 @@ impl Core {
     pub(crate) async fn acp_event(&mut self, thread: ThreadId, run: u64, event: AcpEvent) {
         if self.acp.get(&thread).is_none_or(|current| current.run != run) {
             // Its run was replaced or its thread purged while it started.
-            if let AcpEvent::Started(Ok(handle)) = event {
+            if let AcpEvent::Started(Ok((handle, _))) = event {
                 handle.send(Command::Stop);
             }
             return;
@@ -2430,11 +2441,12 @@ impl Core {
     async fn handle_acp(&mut self, thread: ThreadId, event: AcpEvent) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         match event {
-            AcpEvent::Started(Ok(handle)) => {
+            AcpEvent::Started(Ok((handle, source))) => {
                 for command in run.queued.drain(..) {
                     handle.send(command);
                 }
                 run.handle = Some(handle);
+                run.source = source;
             }
             AcpEvent::Started(Err(error)) => {
                 run.error = Some(error.clone());
@@ -3543,6 +3555,22 @@ struct Seen {
     /// without a thread (ADR 0230).
     #[serde(default)]
     sign_in: Vec<silt_acp::SignInMethod>,
+    /// How it ran when it offered them ([`Launch::source`]): one started
+    /// another way now is asked again. Empty where none was kept.
+    #[serde(default)]
+    source: String,
+}
+
+/// Whether to ask an agent what it offers now, from what was `seen` of it,
+/// how it runs now (`source`), and when this daemon last `asked` it and how
+/// it ran then. One started another way than it was seen is asked at once,
+/// whatever its age, but only once that way, so one that doesn't answer
+/// isn't asked on every look.
+fn ask_now(seen: Option<&Seen>, source: &str, asked: Option<&(i64, String)>, now: i64) -> bool {
+    let changed = seen.is_some_and(|seen| seen.source != source);
+    let stale = seen.is_none_or(|seen| now - seen.seen_ms > ASK_AGAIN_MS);
+    let asked_lately = asked.is_some_and(|(at, asked_source)| now - at <= ASK_AGAIN_MS && (!changed || asked_source == source));
+    (changed || stale) && !asked_lately
 }
 
 /// Whether a setting is the agent's model: tagged so, or, untagged, called so.
@@ -3602,6 +3630,8 @@ pub(crate) struct Offered {
     modes: Option<silt_acp::Modes>,
     settings: Vec<silt_acp::Setting>,
     accepts: Accepts,
+    /// How the agent was started to be asked ([`Launch::source`]).
+    source: String,
 }
 
 /// How long what an agent offers is taken as current: models and effort levels change with its releases.
@@ -3757,12 +3787,13 @@ fn ended(kind: Option<&str>, label: Option<&str>, status: &str) -> String {
 async fn probe_agent(
     events: mpsc::UnboundedSender<Event>,
     info: AgentInfo,
+    launch: (Launch, String),
     data_dir: PathBuf,
     ending: tokio::sync::watch::Receiver<bool>,
     round: std::sync::Arc<std::sync::Mutex<lifecycle::Round>>,
 ) {
     let asked = Instant::now();
-    let (probe, offered) = ask_agent(&info, &data_dir, ending).await;
+    let (probe, offered) = ask_agent(&info, launch, &data_dir, ending).await;
     let took = asked.elapsed();
     lifecycle::probed(&info.id, &probe, took);
     let done = round.lock().unwrap_or_else(std::sync::PoisonError::into_inner).done(&info.id, &probe, took, Instant::now());
@@ -3772,20 +3803,23 @@ async fn probe_agent(
     let _ = events.send(Event::AgentProbed { agent: info.id, offered });
 }
 
+/// Starts `info`'s agent as `launch` says, as a thread would, to ask it
+/// what it offers; the answer is kept as of the launch's source.
 async fn ask_agent(
     info: &AgentInfo,
+    (launch, source): (Launch, String),
     data_dir: &Path,
     mut ending: tokio::sync::watch::Receiver<bool>,
 ) -> (lifecycle::Probe, Option<Offered>) {
     use lifecycle::Probe;
     let command = tokio::select! {
-        command = registry::command(info, data_dir) => match command {
+        command = launch.command(info, data_dir) => match command {
             Ok(command) => command,
             Err(error) => return (Probe::Failed(crate::protocol::error_chain(&error)), None),
         },
         _ = ending.wait_for(|ending| *ending) => return (Probe::Ending, None),
     };
-    let registry::AgentCommand { program, args, env } = command;
+    let (driver, registry::AgentCommand { program, args, env }) = command;
     let cwd = data_dir.join("asking-agents");
     if let Err(error) = std::fs::create_dir_all(&cwd) {
         return (Probe::Failed(format!("could not make {}: {error}", cwd.display())), None);
@@ -3804,7 +3838,8 @@ async fn ask_agent(
         instructions: None,
         deny_read: Vec::new(),
         driver: silt_acp::Driver::Acp,
-    };
+    }
+    .for_driver(driver);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start.for_agent(&info.id), sender);
     let ready = tokio::time::timeout(PROBE_WAIT, async {
@@ -3812,7 +3847,7 @@ async fn ask_agent(
         while let Some(event) = receiver.recv().await {
             match event {
                 silt_acp::Event::Ready { modes, settings, accepts, .. } => {
-                    return (Probe::Offered, Some(Offered { modes, settings, accepts }));
+                    return (Probe::Offered, Some(Offered { modes, settings, accepts, source }));
                 }
                 silt_acp::Event::SignIn(_) => probe = Probe::NeedsSignIn,
                 silt_acp::Event::Failed(error) => probe = Probe::Failed(crate::protocol::error_chain(&*error)),
@@ -4188,6 +4223,49 @@ fn everywhere_instructions(id: &str, data_dir: &Path) -> Option<String> {
     reads.then(|| silt_agents::memory::everywhere_prompt(&silt_agents::memory::everywhere_dir(data_dir))).flatten()
 }
 
+/// How a thread starts an agent, and so how it's asked what it offers.
+enum Launch {
+    /// Codex and Claude Code, where chosen: their own CLI, with Silt
+    /// speaking its protocol instead of their ACP adapter (ADR 0236).
+    Direct(silt_acp::Driver, registry::AgentCommand),
+    /// The registry's command, over ACP.
+    Acp,
+}
+
+impl Launch {
+    fn of(info: &AgentInfo, data_dir: &Path) -> Self {
+        registry::direct(&info.id, data_dir).map_or(Self::Acp, |(driver, command)| Self::Direct(driver, command))
+    }
+
+    /// How the agent runs, as text that changes when it's started another
+    /// way or what it runs is updated, which what it offers may change with:
+    /// the driver, and its CLI's file or its adapter's package.
+    fn source(&self, info: &AgentInfo, programs: &silt_os::Programs) -> String {
+        match self {
+            Self::Direct(driver, command) => format!("{driver:?} {}", registry::program_source(&command.program, programs)),
+            Self::Acp => format!("Acp {}", registry::acp_source(info, programs)),
+        }
+    }
+
+    /// The driver and the command to start it with, downloading the
+    /// adapter's build first where it needs one.
+    async fn command(
+        self,
+        info: &AgentInfo,
+        data_dir: &Path,
+    ) -> Result<(silt_acp::Driver, registry::AgentCommand), registry::RegistryError> {
+        match self {
+            Self::Direct(driver, command) => Ok((driver, command)),
+            Self::Acp => Ok((silt_acp::Driver::Acp, registry::command(info, data_dir).await?)),
+        }
+    }
+}
+
+/// The programs on this machine's `PATH`.
+fn programs_here() -> silt_os::Programs {
+    silt_os::Programs::on(&silt_os::linux_path(&silt_os::program_path()))
+}
+
 pub(crate) fn spawn_agent(
     events: mpsc::UnboundedSender<Event>,
     thread: ThreadId,
@@ -4199,14 +4277,9 @@ pub(crate) fn spawn_agent(
 ) {
     let Confined { sandbox, isolated } = confined;
     tokio::spawn(async move {
-        // Codex and Claude Code, where chosen, run their own CLI with Silt
-        // speaking its protocol instead of their ACP adapter (ADR 0236).
-        let direct = registry::direct(&info.id, &data_dir);
-        let command = match &direct {
-            Some((_, command)) => Ok(command.clone()),
-            None => registry::command(&info, &data_dir).await,
-        };
-        let registry::AgentCommand { program, args, env } = match command {
+        let launch = Launch::of(&info, &data_dir);
+        let source = launch.source(&info, &programs_here());
+        let (driver, registry::AgentCommand { program, args, env }) = match launch.command(&info, &data_dir).await {
             Ok(command) => command,
             Err(error) => {
                 lifecycle::not_started(&info.id, thread, &crate::protocol::error_chain(&error));
@@ -4216,9 +4289,7 @@ pub(crate) fn spawn_agent(
         };
         start.program = program;
         start.args = args;
-        if let Some((driver, _)) = direct {
-            start = start.for_driver(driver);
-        }
+        start = start.for_driver(driver);
         let workspace_env = std::mem::take(&mut start.env);
         // The registry's and the workspace's variables are meant for the agent;
         // the rest come from the daemon's own environment.
@@ -4269,7 +4340,7 @@ pub(crate) fn spawn_agent(
         let _ended = Aborting(outside);
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let handle = silt_acp::start(start.for_agent(&info.id), sender);
-        let _ = events.send(Event::Acp { thread, run, event: AcpEvent::Started(Ok(handle)) });
+        let _ = events.send(Event::Acp { thread, run, event: AcpEvent::Started(Ok((handle, source))) });
         while let Some(event) = receiver.recv().await {
             log.saw(&event, Instant::now());
             // Only the log reads them: each would cost the agent's side a turn.
@@ -4351,6 +4422,65 @@ mod tests {
     use silt_types::{ActorId, FamilyId};
 
     use super::*;
+
+    #[test]
+    fn an_agents_source_changes_with_its_driver_and_its_clis_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cli = dir.path().join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&cli, "v1").expect("the CLI");
+        silt_os::make_executable(&cli).expect("executable");
+        let modified = |seconds| {
+            let file = std::fs::File::options().write(true).open(&cli).expect("the CLI");
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)).expect("modified");
+        };
+        let programs = programs_here();
+        let adapter = |version: &str| AgentInfo {
+            id: registry::CLAUDE_AGENT.into(),
+            name: "Claude".into(),
+            description: String::new(),
+            distribution: registry::Distribution::Binary {
+                archive: format!("https://example.test/claude-agent-acp-{version}.zip"),
+                cmd: "claude-agent-acp".into(),
+                args: Vec::new(),
+                sha256: None,
+            },
+            clis: Vec::new(),
+            unverified: false,
+        };
+        let info = adapter("0.109.0");
+        let command = registry::AgentCommand { program: cli.to_string_lossy().into_owned(), args: Vec::new(), env: Vec::new() };
+        let direct = || Launch::Direct(silt_acp::Driver::ClaudeStreamJson, command.clone()).source(&info, &programs);
+
+        modified(1_000_000);
+        let first = direct();
+        assert_eq!(first, direct());
+        assert_ne!(first, Launch::Acp.source(&info, &programs), "the adapter isn't the CLI driven directly");
+        assert_ne!(Launch::Acp.source(&info, &programs), Launch::Acp.source(&adapter("0.110.0"), &programs));
+        modified(2_000_000);
+        let touched = direct();
+        assert_ne!(first, touched, "an update replaces the CLI");
+        std::fs::write(&cli, "v2, larger").expect("the CLI");
+        modified(2_000_000);
+        assert_ne!(touched, direct(), "an update of another size");
+    }
+
+    #[test]
+    fn an_agent_is_asked_again_once_it_runs_another_way_than_it_was_seen() {
+        let now = 10 * ASK_AGAIN_MS;
+        let kept: Seen = serde_json::from_str(r#"{"modes": null, "settings": []}"#).expect("read without a source");
+        let seen = |source: &str, seen_ms| Seen { seen_ms, source: source.to_owned(), ..Seen::default() };
+        let asked = |at, source: &str| Some((at, source.to_owned()));
+
+        assert!(ask_now(Some(&Seen { seen_ms: now, ..kept }), "Acp npx", None, now), "kept before sources were");
+        assert!(!ask_now(Some(&seen("new", now - 1000)), "new", None, now), "seen lately as it runs now");
+        assert!(ask_now(Some(&seen("old", now - 1000)), "new", None, now), "seen lately, but run another way");
+        assert!(ask_now(Some(&seen("old", now - 1000)), "new", asked(now - 1000, "old").as_ref(), now));
+        assert!(!ask_now(Some(&seen("old", now - 1000)), "new", asked(now - 1000, "new").as_ref(), now), "asked so already");
+        assert!(ask_now(Some(&seen("same", now - ASK_AGAIN_MS - 1)), "same", None, now), "seen too long ago");
+        assert!(!ask_now(Some(&seen("same", 0)), "same", asked(now - 1000, "same").as_ref(), now), "asked lately");
+        assert!(ask_now(None, "new", None, now), "never seen");
+        assert!(!ask_now(None, "new", asked(now - 1000, "other").as_ref(), now), "never answered, asked lately");
+    }
 
     #[test]
     fn usage_is_priced_as_the_model_an_unversioned_choice_stands_for() {
@@ -4470,6 +4600,7 @@ mod tests {
                     clis: Vec::new(),
                     unverified: false,
                 },
+                source: String::new(),
                 last_said: String::new(),
                 sandbox: None,
                 copilot: None,

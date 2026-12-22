@@ -556,8 +556,9 @@ pub struct Core {
     pub(crate) media_files: crate::media::MediaFiles,
     pub(crate) registry_checked: bool,
     /// When this daemon last asked each agent what it offers, by registry
-    /// id, so one that doesn't answer isn't asked again on every look.
-    pub(crate) asked: HashMap<String, i64>,
+    /// id, and how it ran then, so one that doesn't answer isn't asked again
+    /// on every look.
+    pub(crate) asked: HashMap<String, (i64, String)>,
     /// The agents being asked what they offer, and what tells them the
     /// daemon is ending, so none is left running past it.
     pub(crate) probes: tokio::task::JoinSet<()>,

@@ -607,6 +607,48 @@ fn own_command(agent: &AgentInfo, programs: &silt_os::Programs) -> Option<AgentC
     Some(AgentCommand { program: program.to_owned(), args: args.iter().map(|arg| (*arg).to_owned()).collect(), env: Vec::new() })
 }
 
+/// What [`command`] runs `agent` with, as text that changes when it does:
+/// its own CLI that serves ACP where installed, else the registry's package
+/// or build, and the CLI a fork's adapter runs.
+pub fn acp_source(agent: &AgentInfo, programs: &silt_os::Programs) -> String {
+    let with_args = |program: &str, args: &[String]| {
+        std::iter::once(program_source(program, programs)).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ")
+    };
+    if let Some(own) = own_command(agent, programs) {
+        return with_args(&own.program, &own.args);
+    }
+    let mut source = match &agent.distribution {
+        Distribution::Command { program, args, .. } => with_args(program, args),
+        Distribution::Binary { archive, cmd, args, .. } => {
+            [archive, cmd].into_iter().chain(args).cloned().collect::<Vec<_>>().join(" ")
+        }
+        Distribution::Unavailable => String::new(),
+    };
+    if let Some(fork) = fork(&agent.id) {
+        source = format!("{source} {}", program_source(fork.cli, programs));
+    }
+    source
+}
+
+/// A program as text that changes when an update replaces it: its path,
+/// through any links, its size and when it was modified. A bare name is
+/// looked for in `programs`.
+pub fn program_source(program: &str, programs: &silt_os::Programs) -> String {
+    let Some(path) = programs.find(program) else {
+        return program.to_owned();
+    };
+    let path = silt_os::canonicalize(&path).unwrap_or(path);
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return path.display().to_string();
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    format!("{} {} {modified}", path.display(), metadata.len())
+}
+
 fn digest(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
