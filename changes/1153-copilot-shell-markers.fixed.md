@@ -1,0 +1,1 @@
+- Reading a file that mentions a Copilot shell's id no longer shows as a background command still running beside the agent.
