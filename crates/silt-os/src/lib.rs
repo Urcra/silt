@@ -435,6 +435,8 @@ pub fn home_dir() -> Option<PathBuf> {
     home.filter(|home| !home.is_empty()).map(PathBuf::from)
 }
 
+pub mod socket;
+
 /// Where Silt keeps its data: `$SILT_HOME`, else `$XDG_DATA_HOME/silt`, else
 /// `~/.local/share/silt`; on Windows `%LOCALAPPDATA%\silt\data`, which
 /// doesn't roam, as the store and blobs are too big to. Not

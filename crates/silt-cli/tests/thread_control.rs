@@ -419,3 +419,124 @@ fn supervised_daemon_exits_cleanly_once_idle_instead_of_spawning_detached() {
     let after_out = String::from_utf8_lossy(&after.stdout);
     assert_eq!(after_out.trim(), "not running", "no detached daemon should have been spawned: {after_out}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automation_recovers_lost_replies_and_invalidates_the_old_run() {
+    use silt_client::{
+        Client, Endpoint,
+        automation::{Create, Operation, Outcome},
+    };
+    use std::{os::unix::net::UnixStream, time::Duration};
+    use uuid::Uuid;
+    let world = world();
+    let machine = &world.laptop;
+    machine.silt(&["daemon", "start"]);
+    let endpoint = || Endpoint::Home(machine.silt_home.clone());
+    let timeout = Duration::from_secs(30);
+    let client = Client::connect(endpoint(), timeout).await.unwrap();
+    let create = Operation::Create(Create {
+        workspace: "default".into(),
+        agent: "v1".into(),
+        title: Some("SDK test".into()),
+        labels: [("source".into(), "sdk".into())].into(),
+        settings: Default::default(),
+    });
+    let lose_reply = |id: Uuid, work: &Operation| {
+        let socket = silt_daemon::paths::socket_path_in(&machine.silt_home);
+        let mut stream = UnixStream::connect(socket).unwrap();
+        writeln!(stream, "{}", serde_json::json!({"request":"automation_execute","operation":id,"work":work})).unwrap();
+    };
+    async fn recovered(client: &Client, id: Uuid) -> Outcome {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let receipt = client.reconcile(id).await.unwrap();
+                if !matches!(receipt.result, Outcome::Unknown) {
+                    return receipt.result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("daemon records receipt")
+    }
+    let id = Uuid::new_v4();
+    lose_reply(id, &create);
+    drop(client);
+    let client = Client::connect(endpoint(), timeout).await.unwrap();
+    let created = recovered(&client, id).await;
+    let Outcome::Created { thread } = created else { panic!("{created:?}") };
+    assert!(matches!(client.execute(id,create).await.unwrap().result,Outcome::Created{thread:t} if t==thread));
+    assert_eq!(client.find_by_label("default", "source", "sdk").await.unwrap().len(), 1);
+    let idle = || machine.silt(&["thread", "status", &thread, "--wait-until", "idle", "--timeout", "30s"]);
+    idle();
+    let (events, status) = client.observe(&thread).await.unwrap();
+    let run = status.run.unwrap();
+    let dispatch = Uuid::new_v4();
+    let prompt = Operation::Prompt { thread: thread.clone(), dispatch, text: "Which model".into() };
+    assert!(matches!(client.execute(id, prompt.clone()).await.unwrap().result, Outcome::Conflict));
+    let pid = Uuid::new_v4();
+    lose_reply(pid, &prompt);
+    drop(client);
+    let client = Client::connect(endpoint(), timeout).await.unwrap();
+    assert!(matches!(recovered(&client,pid).await,Outcome::Delivered{run:r,..} if r==run));
+    assert!(matches!(client.execute(pid,prompt).await.unwrap().result,Outcome::Delivered{run:r,..} if r==run));
+    idle();
+    let transcript = machine.stdout(&["show", &thread]);
+    assert_eq!(transcript.matches("Which model").count(), 1, "{transcript}");
+    assert_eq!(client.dispatch(dispatch).await.unwrap().unwrap().run_id, run);
+    machine.silt(&["daemon", "restart", "--now"]);
+    let mut events = events;
+    tokio::time::timeout(timeout, async { while events.next().await.is_ok() {} }).await.unwrap();
+    machine.silt(&["thread", "status", &thread, "--json"]);
+    let client = Client::connect(endpoint(), timeout).await.unwrap();
+    assert!(matches!(client.reconcile(pid).await.unwrap().result,Outcome::Delivered{run:r,..} if r==run));
+    assert!(client.dispatch(dispatch).await.unwrap().is_none());
+    assert!(!client.observe(&thread).await.unwrap().1.running);
+    client.set_settled(&thread, true).await.unwrap();
+    assert!(client.observe(&thread).await.unwrap().1.settled);
+    client.set_settled(&thread, false).await.unwrap();
+
+    let next = Operation::Prompt { thread: thread.clone(), dispatch: Uuid::new_v4(), text: "Hello again".into() };
+    let result = client.execute(Uuid::new_v4(), next).await.unwrap().result;
+    assert!(matches!(result,Outcome::Delivered{run:r,..} if r!=run), "{result:?}");
+    assert!(client.dispatch(dispatch).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn automation_keeps_owner_wait_queue_and_settlement_distinct() {
+    use silt_client::{
+        Client, Endpoint,
+        automation::{Create, Outcome, Uuid},
+    };
+    let world = world();
+    let m = &world.laptop;
+    m.silt(&["daemon", "start"]);
+    let client = Client::connect(Endpoint::Home(m.silt_home.clone()), std::time::Duration::from_secs(30)).await.unwrap();
+    let create = Create {
+        agent: "signin".into(),
+        workspace: "default".into(),
+        title: None,
+        labels: Default::default(),
+        settings: Default::default(),
+    };
+    let result = client.create_unprompted(Uuid::new_v4(), create).await.unwrap().result;
+    let Outcome::Created { thread } = result else { panic!("{result:?}") };
+    m.silt(&["thread", "status", &thread, "--wait-until", "waiting", "--timeout", "15s"]);
+    let status = client.status(&thread).await.unwrap();
+    assert!(status.waiting_on_owner && !status.settled);
+    assert_eq!(status.queued, 0);
+    assert_eq!(status.start_error, Some(silt_proto::StartErrorKind::SignInRequired));
+    m.silt(&["thread", "prompt", &thread, "--text", "explicitly queue this"]);
+    assert_eq!(client.status(&thread).await.unwrap().queued, 1);
+    let refused = client.prompt(&thread, Uuid::new_v4(), Uuid::new_v4(), "new assignment").await.unwrap();
+    assert!(matches!(refused.result, Outcome::Rejected { .. }));
+    assert_eq!(client.status(&thread).await.unwrap().queued, 1);
+    client.set_settled(&thread, true).await.unwrap();
+    assert!(client.status(&thread).await.unwrap().settled);
+    client.labels(&thread, &[("sdk".into(), "waiting".into())], &[]).await.unwrap();
+    let matches = client.find_by_label("default", "sdk", "waiting").await.unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, thread);
+    assert!(client.find_by_label("other", "sdk", "waiting").await.unwrap().is_empty());
+}

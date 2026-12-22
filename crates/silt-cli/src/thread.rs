@@ -515,6 +515,9 @@ mod tests {
     #[test]
     fn wait_targets_match_expected_states() {
         let base = ThreadStatusView {
+            run: None,
+            model: None,
+            context: None,
             thread: "t".into(),
             running: true,
             agent: Some("Claude".into()),

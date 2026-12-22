@@ -51,6 +51,8 @@ fn run_start_error(run: &AcpRun) -> Option<silt_proto::StartErrorKind> {
 }
 
 pub(crate) struct AcpRun {
+    pub(crate) public_id: uuid::Uuid,
+    pub(crate) active_dispatch: Option<uuid::Uuid>,
     run: u64,
     pub(crate) info: AgentInfo,
     /// The account it runs on (ADR 0230).
@@ -266,6 +268,7 @@ const BACKGROUND_CHECK: Duration = Duration::from_secs(3);
 
 /// A prompt an agent was started with.
 struct First {
+    dispatch: Option<uuid::Uuid>,
     prompt: String,
     plan: bool,
     attachments: Given,
@@ -1031,6 +1034,16 @@ impl Core {
     /// The agent's side's second part: the agent started where the files'
     /// side made ready.
     pub(crate) async fn acp_start_placed(&mut self, plan: StartPlan, placed: AgentPlaced) -> Result<String, CoreError> {
+        self.acp_start_bound(plan, placed, uuid::Uuid::new_v4(), None).await
+    }
+
+    pub(crate) async fn acp_start_bound(
+        &mut self,
+        plan: StartPlan,
+        placed: AgentPlaced,
+        public_id: uuid::Uuid,
+        dispatch: Option<uuid::Uuid>,
+    ) -> Result<String, CoreError> {
         let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place, account } = plan;
         let AgentPlaced { thread, checkout_id, checkout } = placed;
         if let Some(title) = options.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
@@ -1138,6 +1151,8 @@ impl Core {
         self.acp.insert(
             thread,
             AcpRun {
+                public_id,
+                active_dispatch: None,
                 run,
                 info,
                 account,
@@ -1188,7 +1203,7 @@ impl Core {
                 planning: false,
                 presents_plans,
                 back_to: None,
-                first: options.prompt.map(|prompt| First { prompt, plan: options.plan, attachments, author: None }),
+                first: options.prompt.map(|prompt| First { dispatch, prompt, plan: options.plan, attachments, author: None }),
                 accepts: Accepts::default(),
                 guiding: None,
                 reports_work: false,
@@ -1347,6 +1362,17 @@ impl Core {
         plan: bool,
         attachments: Given,
     ) -> Result<&'static str, CoreError> {
+        self.acp_prompt_for_dispatch(selector, text, plan, attachments, None).await
+    }
+
+    pub(crate) async fn acp_prompt_for_dispatch(
+        &mut self,
+        selector: &str,
+        text: &str,
+        plan: bool,
+        attachments: Given,
+        dispatch: Option<uuid::Uuid>,
+    ) -> Result<&'static str, CoreError> {
         let thread = self.find_thread(selector)?;
         if text.trim().is_empty() {
             return Err(CoreError::Invalid("there is nothing to send".into()));
@@ -1361,6 +1387,9 @@ impl Core {
             .get(&thread)
             .is_some_and(|run| matches!(run.state, AgentState::Idle | AgentState::AwaitingInput) && run.sign_in.is_none());
         if !ready {
+            if dispatch.is_some() {
+                return Err(CoreError::Invalid("attributed prompt requires a ready agent".into()));
+            }
             if plan {
                 return Err(CoreError::Invalid("Plan first starts a turn of its own; send it once this one ends".into()));
             }
@@ -1374,7 +1403,7 @@ impl Core {
             send(run, Command::SetMode(mode));
         }
         let me = self.own_user(thread);
-        self.send_prompt(thread, &me, text, attachments).await?;
+        self.send_prompt_for_dispatch(thread, &me, text, attachments, dispatch).await?;
         Ok("sent")
     }
 
@@ -1384,7 +1413,7 @@ impl Core {
     /// another agent's keeps waiting here, as the queue holds neither.
     async fn queue_first_waiting(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         let Some(run) = self.acp.get_mut(&thread) else { return Ok(()) };
-        if !run.first.as_ref().is_some_and(|first| !first.plan && first.author.is_none()) {
+        if !run.first.as_ref().is_some_and(|first| !first.plan && first.author.is_none() && first.dispatch.is_none()) {
             return Ok(());
         }
         let first = run.first.take().expect("checked above");
@@ -1397,7 +1426,8 @@ impl Core {
         match first.author {
             Some(author) => self.send_prompt(thread, &author, &first.prompt, first.attachments).await?,
             None => {
-                self.acp_prompt_with(&thread.to_string(), &first.prompt, first.plan, first.attachments).await?;
+                self.acp_prompt_for_dispatch(&thread.to_string(), &first.prompt, first.plan, first.attachments, first.dispatch)
+                    .await?;
             }
         }
         Ok(())
@@ -1432,6 +1462,7 @@ impl Core {
             (files, None)
         };
         let run = self.acp.get_mut(&thread).expect("checked above");
+        run.active_dispatch = None;
         // Steering while the agent asks answers its question in your own words.
         let asked = std::mem::take(&mut run.questions);
         for question in &asked {
@@ -1579,6 +1610,17 @@ impl Core {
         text: &str,
         attachments: Given,
     ) -> Result<(), CoreError> {
+        self.send_prompt_for_dispatch(thread, author, text, attachments, None).await
+    }
+
+    async fn send_prompt_for_dispatch(
+        &mut self,
+        thread: ThreadId,
+        author: &str,
+        text: &str,
+        attachments: Given,
+        dispatch: Option<uuid::Uuid>,
+    ) -> Result<(), CoreError> {
         let mut authors = vec![author.to_owned()];
         let mut said = text.trim().to_owned();
         // Silt's notice goes alone, to read back as Silt's; drafts wait for
@@ -1625,6 +1667,7 @@ impl Core {
         if author != crate::judges::SILT {
             run.auto.prompted(&said);
         }
+        run.active_dispatch = dispatch;
         run.state = AgentState::Working;
         run.error = None;
         run.suggestion = None;
@@ -2250,6 +2293,13 @@ impl Core {
                 || !status.escalations.is_empty()
                 || matches!(status.state, AgentState::AwaitingPermission | AgentState::AwaitingInput);
             return Ok(crate::protocol::ThreadStatusView {
+                model: status
+                    .settings
+                    .iter()
+                    .find(|setting| setting.category.as_deref() == Some("model") || setting.id == "model")
+                    .map(|s| s.current.clone()),
+                context: status.context,
+                run: self.acp.get(&thread).filter(|r| r.state.running()).map(|r| r.public_id),
                 thread: thread_id,
                 running: status.state.running(),
                 agent: Some(status.agent),
@@ -2276,6 +2326,9 @@ impl Core {
             None
         };
         Ok(crate::protocol::ThreadStatusView {
+            model: record.and_then(|r| r.settings.get("model").cloned()),
+            context: None,
+            run: None,
             thread: thread_id,
             running: false,
             agent,
@@ -4449,6 +4502,8 @@ mod tests {
         core.acp.insert(
             thread,
             AcpRun {
+                public_id: uuid::Uuid::new_v4(),
+                active_dispatch: None,
                 run: 1,
                 info: AgentInfo {
                     id: "plain".into(),

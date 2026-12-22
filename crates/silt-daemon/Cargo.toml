@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+silt-client = { path = "../silt-client" }
 silt-web = { path = "../silt-web" }
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
@@ -79,7 +81,6 @@ sse-stream = "0.2.6"
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
-rusqlite = { version = "0.43.0", features = ["bundled"] }
 silt-proto = { path = "../silt-proto", features = ["ts"] }
 silt-research = { path = "../silt-research", features = ["ts"] }
 silt-access = { path = "../silt-access", features = ["ts"] }

@@ -138,6 +138,17 @@ impl std::fmt::Debug for CopilotSignIn {
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    AutomationVersion,
+    AutomationExecute {
+        operation: uuid::Uuid,
+        work: silt_client::automation::Operation,
+    },
+    AutomationReceipt {
+        operation: uuid::Uuid,
+    },
+    AutomationBinding {
+        dispatch: uuid::Uuid,
+    },
     /// Where this daemon looks for agents' sessions: each of
     /// `silt_agents::HOME_VARIABLES` with its value here.
     AgentHomes,
@@ -4017,6 +4028,12 @@ pub struct StartOptions {
 /// Machine-readable snapshot of a thread's agent and settled state (ADR 0220).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<uuid::Uuid>,
     pub thread: String,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
