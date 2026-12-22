@@ -1521,6 +1521,14 @@ impl Core {
         match outcome {
             Steered::Injected | Steered::StartedNewTurn => {
                 self.record_steer(thread, &text).await?;
+                // A turn it started is the person's, as a prompt's is, not
+                // one the agent took up by itself.
+                if outcome == Steered::StartedNewTurn
+                    && let Some(run) = self.acp.get_mut(&thread)
+                    && matches!(run.state, AgentState::Idle | AgentState::AwaitingInput)
+                {
+                    run.state = AgentState::Working;
+                }
                 self.agent_changed(thread).await;
                 return Ok(());
             }
@@ -4670,6 +4678,97 @@ mod tests {
         );
     }
 
+    /// An idle run of a plain agent, in `checkout`, as the daemon keeps one.
+    fn idle_run(checkout: &Path) -> AcpRun {
+        AcpRun {
+            run: 1,
+            info: AgentInfo {
+                id: "plain".into(),
+                name: "Plain agent".into(),
+                description: String::new(),
+                distribution: silt_acp::registry::Distribution::default(),
+                clis: Vec::new(),
+                unverified: false,
+            },
+            last_said: String::new(),
+            sandbox: None,
+            copilot: None,
+            computer: false,
+            folders: std::collections::BTreeMap::new(),
+            ports: crate::folders::Ports::default(),
+            token: String::new(),
+            workspace: silt_workspace::WorkspaceId::new("test").expect("a workspace id"),
+            auto: crate::judges::AutoState::default(),
+            resume_note: None,
+            checkout_id: CheckoutId(1),
+            checkout: checkout.to_path_buf(),
+            handle: None,
+            queued: Vec::new(),
+            local_model: None,
+            account: silt_workspace::AccountName::default_account(),
+            session: None,
+            load: None,
+            primer: None,
+            state: AgentState::Idle,
+            text: String::new(),
+            thought: String::new(),
+            thought_ms: 0,
+            asking: Vec::new(),
+            questions: Vec::new(),
+            waits: lifecycle::Waits::default(),
+            context: None,
+            ready_once: false,
+            error: None,
+            tool_output: HashMap::new(),
+            tool_images: HashMap::new(),
+            steering: None,
+            steers: false,
+            steered: Vec::new(),
+            waiting_steers: Vec::new(),
+            resent_steers: Vec::new(),
+            steer_files: HashMap::new(),
+            tool_kinds: HashMap::new(),
+            tool_said: HashMap::new(),
+            within: None,
+            modes: None,
+            settings: Vec::new(),
+            commands: Vec::new(),
+            suggestion: None,
+            chosen_settings: Vec::new(),
+            planning: false,
+            presents_plans: false,
+            back_to: None,
+            first: None,
+            accepts: Accepts::default(),
+            guiding: None,
+            reports_work: false,
+            own_turn: false,
+            settles: false,
+            said_at: None,
+            said_after: None,
+            status_told_at: None,
+            calls_running: HashSet::new(),
+            edited: std::collections::BTreeSet::new(),
+            labels: HashMap::new(),
+            woke_by: Vec::new(),
+            background: HashMap::new(),
+            subagents: HashMap::new(),
+            background_listed: 0,
+            background_checked: Instant::now(),
+            transcript_read: Instant::now(),
+            stopped_tasks: HashSet::new(),
+            ignored_tasks: HashSet::new(),
+            source: String::new(),
+            transcript: None,
+            read_ended: HashSet::new(),
+            hush: None,
+            stopped: false,
+            sign_in: None,
+            last_prompt: None,
+            resend: None,
+        }
+    }
+
     #[tokio::test]
     async fn a_subagents_own_subagents_are_counted_too() {
         let data = tempfile::tempdir().expect("temp dir");
@@ -4680,91 +4779,8 @@ mod tests {
         core.acp.insert(
             thread,
             AcpRun {
-                run: 1,
-                info: AgentInfo {
-                    id: "plain".into(),
-                    name: "Plain agent".into(),
-                    description: String::new(),
-                    distribution: silt_acp::registry::Distribution::default(),
-                    clis: Vec::new(),
-                    unverified: false,
-                },
-                source: String::new(),
-                last_said: String::new(),
-                sandbox: None,
-                copilot: None,
-                computer: false,
-                folders: std::collections::BTreeMap::new(),
-                ports: crate::folders::Ports::default(),
-                token: String::new(),
-                workspace: silt_workspace::WorkspaceId::new("test").expect("a workspace id"),
-                auto: crate::judges::AutoState::default(),
-                resume_note: None,
-                checkout_id: CheckoutId(1),
-                checkout: data.path().to_path_buf(),
-                handle: None,
-                queued: Vec::new(),
-                local_model: None,
-                account: silt_workspace::AccountName::default_account(),
-                session: None,
-                load: None,
-                primer: None,
-                state: AgentState::Idle,
-                text: String::new(),
-                thought: String::new(),
-                thought_ms: 0,
-                asking: Vec::new(),
-                questions: Vec::new(),
-                waits: lifecycle::Waits::default(),
-                context: None,
-                ready_once: false,
-                error: None,
-                tool_output: HashMap::new(),
-                tool_images: HashMap::new(),
-                steering: None,
-                steers: false,
-                steered: Vec::new(),
-                waiting_steers: Vec::new(),
-                resent_steers: Vec::new(),
-                steer_files: HashMap::new(),
-                tool_kinds: HashMap::new(),
-                tool_said: HashMap::new(),
-                within: None,
-                modes: None,
-                settings: Vec::new(),
-                commands: Vec::new(),
-                suggestion: None,
-                chosen_settings: Vec::new(),
-                planning: false,
-                presents_plans: false,
-                back_to: None,
-                first: None,
-                accepts: Accepts::default(),
-                guiding: None,
-                reports_work: false,
-                own_turn: false,
-                settles: false,
-                said_at: None,
-                said_after: None,
-                status_told_at: None,
-                calls_running: HashSet::new(),
-                edited: std::collections::BTreeSet::new(),
-                labels: HashMap::new(),
-                woke_by: Vec::new(),
-                background: HashMap::new(),
                 subagents: HashMap::from([("call-a".to_owned(), Subagent { agent: Some("agent-a".to_owned()), parent: None })]),
-                background_listed: 0,
-                background_checked: Instant::now(),
-                transcript_read: Instant::now(),
-                stopped_tasks: HashSet::new(),
-                ignored_tasks: HashSet::new(),
-                transcript: None,
-                read_ended: HashSet::new(),
-                hush: None,
-                stopped: false,
-                sign_in: None,
-                last_prompt: None,
-                resend: None,
+                ..idle_run(data.path())
             },
         );
         let nested = |call: &str, agent: &str| Update::ToolUpdate {
@@ -4804,6 +4820,33 @@ mod tests {
         let run = &core.acp[&thread];
         assert!(run.subagents.is_empty(), "nothing a subagent started stays counted once it ends");
         assert_eq!(run.woke_by.len(), 1, "the top-level subagent ending is what woke the main agent");
+    }
+
+    /// A steer the agent ran as a turn of its own once its turn ended, as
+    /// Claude Code does with one it couldn't take in, is the person's turn:
+    /// its start isn't the agent waking by itself.
+    #[tokio::test]
+    async fn a_turn_a_steer_started_is_not_a_wake() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let thread = ThreadId(7);
+        let said = "End the story with the word BANANA.".to_owned();
+        let run = AcpRun {
+            reports_work: true,
+            waiting_steers: vec![said.clone()],
+            woke_by: vec!["a background command ended".to_owned()],
+            ..idle_run(data.path())
+        };
+        core.acp.insert(thread, run);
+        let steered = silt_acp::Event::Steered { text: said, outcome: silt_acp::Steered::StartedNewTurn };
+        core.acp_event(thread, 1, AcpEvent::Agent(steered)).await;
+        core.acp_event(thread, 1, AcpEvent::Agent(silt_acp::Event::Working)).await;
+        let run = &core.acp[&thread];
+        assert_eq!(run.state, AgentState::Working);
+        assert!(run.waiting_steers.is_empty());
+        assert_eq!(run.woke_by.len(), 1, "no wake took its cause");
     }
 
     #[test]

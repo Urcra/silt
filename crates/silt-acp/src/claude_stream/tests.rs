@@ -147,9 +147,55 @@ fn slash_commands_run_as_claude_code_s_own() {
         .collect();
     assert_eq!(
         contexts,
-        [32_557, 10_068, 10_068, 10_068],
-        "/hello's turn, the compaction's and its turn's, then /context's, whose synthetic message used none"
+        [32_555, 32_555, 10_068, 10_068, 10_068],
+        "/hello's request and its turn's end, the compaction's and its turn's, then /context's, whose synthetic message used none"
     );
+}
+
+/// The context is told as each of the agent's own requests starts, not
+/// only as the turn ends, as Claude's adapter told it after each request;
+/// a subagent's requests aren't the session's context. Recorded from a turn
+/// of three requests that left a subagent in the background, and the turn
+/// its end woke.
+#[test]
+fn the_context_is_told_as_each_of_the_agent_s_requests_starts() {
+    let args = vec![format!("--session-id={SESSION}")];
+    let (mut session, _) = Session::new(PathBuf::from("/tmp/claude-ctx-repo"), &args, "claude".to_owned());
+    let answer: Value = serde_json::from_str(include_str!("fixtures/initialize.json")).expect("json");
+    let opened = session.read(&answer);
+    let asked = sent(&opened);
+    let window = asked.iter().find(|line| line["request"]["subtype"] == "get_context_usage").expect("the window asked for");
+    // Claude Code answers it without a request to the model.
+    let told = events(session.read(&json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": window["request_id"],
+        "response": {"model": "claude-haiku-5-5", "totalTokens": 27_417, "rawMaxTokens": 1_000_000},
+    }})));
+    assert!(told.is_empty(), "nothing to tell before a request: {told:?}");
+    prompt(&mut session, "Run echo one, then an Agent");
+    let said = read_all(&mut session, include_str!("fixtures/context.jsonl"));
+    let contexts: Vec<(u64, u64)> = said
+        .iter()
+        .filter_map(|event| match event {
+            Event::Context { used, size, .. } => Some((*used, *size)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        [
+            (32_039, 1_000_000),
+            (32_143, 1_000_000),
+            (32_664, 1_000_000),
+            // The turn's end tells it again; the subagent's 19,072 and 22,524 aren't told.
+            (32_664, 1_000_000),
+            (33_412, 1_000_000),
+            (33_412, 1_000_000),
+        ],
+        "each request's prompt once, as Claude Code's /context counts it"
+    );
+    let first_text = said.iter().position(|event| matches!(event, Event::Update(_))).expect("updates");
+    let first_context = said.iter().position(|event| matches!(event, Event::Context { .. })).expect("context");
+    assert!(first_context < first_text, "told as the request starts");
 }
 
 #[test]
@@ -176,7 +222,7 @@ fn a_tool_call_is_announced_once_with_its_input_and_ends_with_its_output() {
     assert!(
         matches!(end, [
             Event::TurnUsage { output: 102, cache_read: 45_519, by_model, .. },
-            Event::Context { used: 32_162, size: 1_000_000, .. },
+            Event::Context { used: 32_158, size: 1_000_000, .. },
             Event::TurnEnded { reason: StopReason::EndTurn },
         ] if by_model[0].model == "claude-haiku-5-5"),
         "{end:#?}"
@@ -287,6 +333,81 @@ fn a_steer_goes_into_the_turn_and_is_told_once_claude_code_takes_it_in() {
         })
         .collect();
     assert_eq!(answer, "ok\n\nBANANA");
+}
+
+/// Claude Code takes a steer in only at the turn's next request. A turn of
+/// text alone has none, so Claude Code runs the steer as a turn of its own
+/// right after, which is what's told. Recorded from a story asked for with
+/// no tools, steered as it was written.
+#[test]
+fn a_steer_the_turn_ended_before_starts_a_turn_of_its_own() {
+    let mut session = session();
+    prompt(&mut session, "Write a story");
+    let fixture = include_str!("fixtures/steer_after.jsonl");
+    let mut said = read_all(&mut session, &fixture.lines().take(6).collect::<Vec<_>>().join("\n"));
+    let steer = sent(&session.command(Command::Steer("End the story with the word BANANA.".into())));
+    let uuid = steer[0]["uuid"].as_str().expect("an id").to_owned();
+    let rest = fixture.lines().skip(6).collect::<Vec<_>>().join("\n").replace("5deb1b62-d59e-45ae-8d07-fe13c26b3682", &uuid);
+    said.extend(read_all(&mut session, &rest));
+    let told: Vec<&Event> =
+        said.iter().filter(|event| matches!(event, Event::Steered { .. } | Event::TurnEnded { .. } | Event::Working)).collect();
+    assert!(
+        matches!(
+            told[..],
+            [
+                Event::TurnEnded { .. },
+                Event::Steered { outcome: crate::Steered::StartedNewTurn, .. },
+                Event::Working,
+                Event::TurnEnded { .. },
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// Claude Code holds a prompt that starts with `/` until the turn ends,
+/// however long, and sent to run at once, a command such as `/compact` or
+/// a custom one ends the work: the daemon sends it as the next prompt.
+#[test]
+fn a_command_steer_is_the_next_prompt() {
+    let mut session = session();
+    prompt(&mut session, "Run sleep 4 three times");
+    for text in ["/hello Ada", "  /compact", "/goals"] {
+        let out = session.command(Command::Steer(text.into()));
+        assert!(sent(&out).is_empty(), "not sent to Claude Code: {out:?}");
+        assert!(
+            matches!(&events(out)[..], [Event::Steered { text: said, outcome: crate::Steered::PromptRequired }] if said == text),
+            "{text}"
+        );
+    }
+}
+
+/// `/goal` is set at once and the work goes on toward it. Sent to run at
+/// once, Claude Code ends the request it came into and goes on: that
+/// request's end isn't the turn's. Recorded from three `sleep 4` calls,
+/// steered after the first.
+#[test]
+fn a_goal_steer_is_set_at_once_and_the_turn_goes_on() {
+    let mut session = session();
+    prompt(&mut session, "Run sleep 4 three times");
+    let fixture = include_str!("fixtures/goal.jsonl");
+    let mut said = read_all(&mut session, &fixture.lines().take(10).collect::<Vec<_>>().join("\n"));
+    let steer = sent(&session.command(Command::Steer("/goal the file a.txt says hi".into())));
+    assert_eq!(steer[0]["priority"], "now");
+    let uuid = steer[0]["uuid"].as_str().expect("an id").to_owned();
+    let rest = fixture.lines().skip(10).collect::<Vec<_>>().join("\n").replace("c2a79d37-b47c-4761-90b1-e319967416b6", &uuid);
+    said.extend(read_all(&mut session, &rest));
+    let told: Vec<&Event> =
+        said.iter().filter(|event| matches!(event, Event::Steered { .. } | Event::TurnEnded { .. } | Event::Working)).collect();
+    assert!(
+        matches!(
+            told[..],
+            [Event::Steered { outcome: crate::Steered::Injected, .. }, Event::TurnEnded { reason: StopReason::EndTurn }]
+        ),
+        "one turn, the goal in it: {told:?}"
+    );
+    let calls = updates(&said).iter().filter(|update| matches!(update, Update::ToolCall { .. })).count();
+    assert_eq!(calls, 4, "the first sleep, the goal's check and the two sleeps left");
 }
 
 #[test]
