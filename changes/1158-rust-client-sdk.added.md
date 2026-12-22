@@ -1,0 +1,1 @@
+- Added the [Rust client SDK](crates/silt-client/README.md) for observing local threads and reconciling automation requests after a lost reply.

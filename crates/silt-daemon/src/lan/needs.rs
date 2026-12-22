@@ -394,6 +394,7 @@ impl Request {
             | Self::LanPhoneRevoke { .. }
             | Self::LanForget { .. }
             // A stream of events and headless thread control only the daemon's socket carries.
+            | Self::AutomationVersion | Self::AutomationExecute { .. } | Self::AutomationReceipt { .. } | Self::AutomationBinding { .. }
             | Self::ThreadPrompt { .. }
             | Self::ThreadStatus { .. }
             | Self::ThreadLabel { .. }

@@ -7094,6 +7094,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "silt-agents",
+ "silt-client",
  "silt-computer",
  "silt-crdt",
  "silt-daemon",
@@ -7126,6 +7127,19 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "silt-client"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "silt-os",
+ "silt-proto",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -7184,6 +7198,7 @@ dependencies = [
  "silt-acp",
  "silt-agents",
  "silt-checkout",
+ "silt-client",
  "silt-computer",
  "silt-crdt",
  "silt-design",

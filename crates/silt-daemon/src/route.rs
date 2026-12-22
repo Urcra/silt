@@ -44,6 +44,7 @@ impl Request {
             Self::StartSession { .. }
             | Self::CloudThreadStarted { .. }
             | Self::AcpStart { .. }
+            | Self::AutomationExecute { .. }
             | Self::ThreadPrompt { .. }
             | Self::DesignStart(_) => Routed::Carried,
             // Recorded and compared by the files' side, written by the
@@ -147,6 +148,13 @@ impl Doors {
     /// Whether the daemon still takes requests.
     pub(crate) fn send(&self, request: Request, reply: oneshot::Sender<Response>) -> bool {
         let Some(files) = &self.files else {
+            if matches!(request, Request::AutomationExecute { .. }) {
+                let agent = self.agent.reach();
+                tokio::spawn(async move {
+                    let _ = reply.send(carry(&agent, &agent, request).await);
+                });
+                return true;
+            }
             return self.agent.send(request, reply);
         };
         match request.routed() {
@@ -261,6 +269,9 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::AcpStart { thread, clone, agent, options } => {
             to_response(start_agent(agents, files, thread, clone, agent, *options).await)
+        }
+        Request::AutomationExecute { operation, work } => {
+            to_response(crate::automation::execute(agents, files, operation, work).await)
         }
         Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
             let outcome = async {

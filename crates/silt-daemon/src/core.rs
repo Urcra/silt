@@ -2115,6 +2115,10 @@ impl Core {
             Request::ArtifactVersion { thread, id, version } => {
                 to_response(self.artifact_version_of(&thread, &id, version).await)
             }
+            Request::AutomationVersion => Response::ok(1),
+            Request::AutomationExecute { .. } => Response::error("automation requires the daemon router"),
+            Request::AutomationReceipt { operation } => to_response(crate::automation::receipt(&self.data_dir, operation).await),
+            Request::AutomationBinding { dispatch } => to_response(crate::automation::binding(self, dispatch).await),
             Request::Ping => Response::ok("pong"),
             Request::Compact => to_response(self.compact().await),
             Request::Evict => to_response(self.evict().await),

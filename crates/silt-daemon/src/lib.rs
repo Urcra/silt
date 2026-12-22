@@ -5,6 +5,7 @@ mod agent_memory;
 mod artifacts;
 mod asks;
 mod attribution;
+mod automation;
 mod blame;
 mod bus;
 mod capture;
