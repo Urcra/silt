@@ -126,7 +126,49 @@ pub(crate) fn save_price_overrides(data_dir: &Path, incoming: PriceOverrides) ->
     Ok(cleaned)
 }
 
-fn to_usage_record(row: UsageRow, meta: &ThreadMeta) -> UsageRecord {
+/// The model a usage row is priced as. Daemons before this one recorded an
+/// ACP turn with no model, or with its picker's id (`opus`), so such a row
+/// takes its thread's model setting and the model that choice stands for.
+#[derive(Default)]
+struct PricedModels {
+    seen: HashMap<String, crate::acp::SeenModels>,
+    runs: HashMap<ThreadId, std::collections::BTreeMap<String, String>>,
+}
+
+impl PricedModels {
+    async fn load(store: &silt_store::Store, data_dir: &Path) -> Self {
+        let runs = store.agent_runs().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "agent runs can't be read; usage without a model stays unpriced");
+            HashMap::new()
+        });
+        Self {
+            seen: crate::acp::seen_models(data_dir),
+            runs: runs.into_iter().map(|(thread, run)| (thread, run.settings)).collect(),
+        }
+    }
+
+    /// A choice resolved to a name, `Opus 5.5`, reads as the model it's
+    /// priced as, so it adds up with the rows that named that model.
+    fn model_of(&self, row: &UsageRow, prices: &PriceBook) -> Option<String> {
+        let seen = self.seen.get(&row.agent);
+        // A subagent may run on another model than the one the thread chose.
+        let chosen = || {
+            if !row.side.is_empty() {
+                return None;
+            }
+            let setting = seen.map_or("model", |seen| seen.setting.as_str());
+            self.runs.get(&row.thread)?.get(setting).cloned()
+        };
+        let model = row.model.clone().or_else(chosen)?;
+        let Some(named) = seen.and_then(|seen| seen.named.get(&model)).filter(|named| **named != model) else {
+            return Some(model);
+        };
+        Some(prices.lookup(named).map_or_else(|| named.clone(), |(_, _, key)| key))
+    }
+}
+
+fn to_usage_record(row: UsageRow, meta: &ThreadMeta, models: &PricedModels, prices: &PriceBook) -> UsageRecord {
+    let model = models.model_of(&row, prices);
     UsageRecord {
         thread_id: row.thread.to_string(),
         family_id: meta.family.to_string(),
@@ -135,7 +177,7 @@ fn to_usage_record(row: UsageRow, meta: &ThreadMeta) -> UsageRecord {
         project_name: meta.project_name.clone(),
         workspace_name: Some(meta.workspace_name.clone()),
         agent: row.agent,
-        model: row.model,
+        model,
         is_subagent: !row.side.is_empty(),
         time_ms: row.time_ms,
         tokens: TokenCounts {
@@ -205,12 +247,13 @@ impl Core {
             }
             let overrides = load_price_overrides(&data_dir);
             let prices = price_book(&data_dir, overrides);
+            let models = PricedModels::load(&store, &data_dir).await;
             let rows = store.usage_rows(params.since_ms, params.until_ms).await?;
             let records: Vec<UsageRecord> = rows
                 .into_iter()
                 .filter_map(|row| {
                     let info = meta.get(&row.thread)?;
-                    info.matches_workspace(params.workspace.as_deref()).then(|| to_usage_record(row, info))
+                    info.matches_workspace(params.workspace.as_deref()).then(|| to_usage_record(row, info, &models, &prices))
                 })
                 .collect();
             let query = Query {
@@ -251,9 +294,12 @@ impl Core {
             }
             let overrides = load_price_overrides(&data_dir);
             let prices = price_book(&data_dir, overrides);
+            let models = PricedModels::load(&store, &data_dir).await;
             let rows = store.usage_rows_for_family(family).await?;
-            let records: Vec<UsageRecord> =
-                rows.into_iter().filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info))).collect();
+            let records: Vec<UsageRecord> = rows
+                .into_iter()
+                .filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models, &prices)))
+                .collect();
             Ok(silt_usage::summarize_thread(&records, &id.to_string(), &family.to_string(), &prices))
         })
     }
@@ -297,9 +343,12 @@ async fn build_prices_view(
     }
     let overrides = load_price_overrides(&data_dir);
     let prices = price_book(&data_dir, overrides.clone());
+    let models = PricedModels::load(&store, &data_dir).await;
     let rows = store.usage_rows(None, None).await?;
-    let records: Vec<UsageRecord> =
-        rows.into_iter().filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info))).collect();
+    let records: Vec<UsageRecord> = rows
+        .into_iter()
+        .filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models, &prices)))
+        .collect();
     let unpriced = silt_usage::unpriced_models(&records, &prices);
     Ok(UsagePricesView {
         snapshot: prices.snapshot().to_owned(),
@@ -332,5 +381,46 @@ mod tests {
         let mut bad = PriceOverrides::default();
         bad.overrides.insert("bad".into(), PriceOverride { input: -1.0, cache_read: None, cache_write: None, output: 2.0 });
         assert!(save_price_overrides(dir.path(), bad).is_err());
+    }
+
+    #[test]
+    fn a_turn_without_its_model_or_with_a_picker_s_id_is_priced_as_the_model_chosen() {
+        let (chosen, other) = (ThreadId(1), ThreadId(2));
+        let claude = crate::acp::SeenModels {
+            setting: "model".into(),
+            named: [("opus", "Opus 5.5"), ("claude-opus-4-8", "claude-opus-4-8")]
+                .map(|(id, model)| (id.to_owned(), model.to_owned()))
+                .into(),
+        };
+        let models = PricedModels {
+            seen: [("claude-acp".to_owned(), claude)].into(),
+            runs: [(chosen, [("model".to_owned(), "opus".to_owned())].into())].into(),
+        };
+        let row = |thread, side: &str, model: Option<&str>| UsageRow {
+            thread,
+            message_key: "m".into(),
+            family: FamilyId(1),
+            side: side.into(),
+            time_ms: 0,
+            agent: "claude-acp".into(),
+            model: model.map(str::to_owned),
+            input_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 1,
+            reasoning_tokens: 0,
+            cost_micros: None,
+            is_local: false,
+        };
+
+        let prices = PriceBook::default();
+        let model_of = |row: UsageRow| models.model_of(&row, &prices);
+        assert_eq!(model_of(row(other, "", Some("opus"))).as_deref(), Some("claude-opus-5-5"), "as the rows naming it");
+        assert_eq!(model_of(row(chosen, "", None)).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(model_of(row(other, "", Some("claude-haiku-5-5"))).as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(model_of(row(other, "", Some("claude-opus-4-8"))).as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(model_of(row(chosen, "explore", None)), None, "a subagent may run on another model");
+        assert_eq!(model_of(row(other, "", None)), None);
     }
 }
