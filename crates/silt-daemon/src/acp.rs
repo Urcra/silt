@@ -1288,6 +1288,7 @@ impl Core {
             memory: None,
             instructions: None,
             deny_read: Vec::new(),
+            driver: silt_acp::Driver::Acp,
         })
     }
 
@@ -3802,6 +3803,7 @@ async fn ask_agent(
         memory: None,
         instructions: None,
         deny_read: Vec::new(),
+        driver: silt_acp::Driver::Acp,
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start.for_agent(&info.id), sender);
@@ -4197,7 +4199,14 @@ pub(crate) fn spawn_agent(
 ) {
     let Confined { sandbox, isolated } = confined;
     tokio::spawn(async move {
-        let registry::AgentCommand { program, args, env } = match registry::command(&info, &data_dir).await {
+        // Codex and Claude Code, where chosen, run their own CLI with Silt
+        // speaking its protocol instead of their ACP adapter (ADR 0236).
+        let direct = registry::direct(&info.id);
+        let command = match &direct {
+            Some((_, command)) => Ok(command.clone()),
+            None => registry::command(&info, &data_dir).await,
+        };
+        let registry::AgentCommand { program, args, env } = match command {
             Ok(command) => command,
             Err(error) => {
                 lifecycle::not_started(&info.id, thread, &crate::protocol::error_chain(&error));
@@ -4207,6 +4216,9 @@ pub(crate) fn spawn_agent(
         };
         start.program = program;
         start.args = args;
+        if let Some((driver, _)) = direct {
+            start = start.for_driver(driver);
+        }
         let workspace_env = std::mem::take(&mut start.env);
         // The registry's and the workspace's variables are meant for the agent;
         // the rest come from the daemon's own environment.
