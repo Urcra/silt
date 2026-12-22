@@ -19,7 +19,7 @@ Every page shares the sidebar:
 - **Needs you:** an agent waiting on a permission or a plan, a merge request waiting for your review, or a mention. Answer a permission or approve a plan right there.
 - **Pinned.**
 - **Chats:** your chats, in the same order as a project's threads (see [chats](#chats)).
-- **Projects:** each project's threads. Those with activity in the last five minutes, or an agent at work, come first by title, so agents answering in turn don't swap places; the rest follow, newest first. Pinned threads are ordered the same way. A spinner marks an agent at work; amber marks one waiting on you. Snoozed and settled threads, and those untouched for two weeks, are behind a "Show" link under the project. Projects with nothing newer than that fold into one **Older projects** row at the end. Anything running or waiting on you stays in view however old. A project's `+` starts a thread in it.
+- **Projects:** Projects with activity in the last five minutes or an agent at work appear first, in alphabetical order. The rest follow in order of most recent activity. Within each project, active threads come first by title, followed by the rest, newest first. Pinned threads are ordered the same way. A spinner marks an agent at work; amber marks one waiting on you. Snoozed and settled threads, and those untouched for two weeks, are behind a "Show" link under the project. Projects with nothing newer than that fold into one **Older projects** row at the end. Anything running or waiting on you stays in view however old. A project's `+` starts a thread in it.
 - At the bottom, this machine and its running agents, and **Settings**.
 
 What changed since you last looked is marked unread.
