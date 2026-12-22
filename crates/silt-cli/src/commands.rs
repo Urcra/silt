@@ -728,7 +728,13 @@ impl Run<'_> {
         let servers = if held.token.is_empty() {
             Vec::new()
         } else {
-            silt_daemon::mcp_servers::on_in(&paths::data_dir(), held.workspace.id.as_str(), held.policy.as_ref())
+            silt_daemon::mcp_servers::for_thread(
+                &paths::data_dir(),
+                self.thread,
+                held.workspace.id.as_str(),
+                held.policy.as_ref(),
+            )
+            .or_raise(|| CliError("cannot read this thread’s MCP servers".into()))?
         };
         if !held.token.is_empty() && (any_on || computer_profile.is_some() || !servers.is_empty()) {
             bind_run_token(&held.token, self.thread)?;

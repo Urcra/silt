@@ -194,8 +194,8 @@ export function McpServersTab() {
   return (
     <>
       <p className="text-sm text-fg-2">
-        Tools from MCP servers you name, for every agent Silt starts in the workspaces you pick, sandboxed or not, and for
-        artifact pages you allow.
+        Choose which workspaces can use each server. Select “Off by default” in a server’s settings to add it only in selected
+        threads. Artifact pages have their own permissions.
       </p>
       {!(servers.isSuccess && views.length === 0) && (
         <div className="flex flex-wrap items-center gap-2">
@@ -611,6 +611,7 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
   const [signedIn, setSignedIn] = useState<string | null>()
   const [rules, setRules] = useState(seed.server?.rules ?? {})
   const [chosen, setChosen] = useState<string[]>()
+  const [offByDefault, setOffByDefault] = useState(seed.server?.off_by_default ?? false)
   const [pagesOn, setPagesOn] = useState(Object.values(seed.server?.pages ?? {}).some(Boolean))
   const servers = useQuery({ queryKey: keys.mcpServers, queryFn: api.mcpServers })
   // Which wait for a sign-in is current; going back, closing or signing in again ends the one before.
@@ -765,7 +766,7 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
     if (!kept) return
     const pages = pagesOn ? (Object.values(kept.pages).some(Boolean) ? kept.pages : readsFor(tools.data ?? [])) : {}
     run(async () => {
-      await api.putMcpServer({ ...kept, workspaces: shownWorkspaces, rules, pages }, kept.name)
+      await api.putMcpServer({ ...kept, workspaces: shownWorkspaces, off_by_default: offByDefault, rules, pages }, kept.name)
       void queries.invalidateQueries({ queryKey: keys.mcpServers })
       toast(editing ? `Saved ${kept.name}` : `Added ${kept.name}`, 'ok')
       onClose()
@@ -1095,6 +1096,10 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
             <WorkspaceChips label={kept.name} on={shownWorkspaces} onChange={setChosen} />
           </div>
           <span className="flex items-center gap-1 text-sm">
+            <Switch on={offByDefault} label="Off by default" onChange={setOffByDefault} />
+            Off by default <span className={SUB}>Enable in individual threads from the MCP menu.</span>
+          </span>
+          <span className="flex items-center gap-1 text-sm">
             <Switch on={pagesOn} label="Pages may use it" onChange={setPagesOn} />
             Artifact pages may use it <span className={SUB}>— you tick their tools on its page</span>
           </span>
@@ -1267,6 +1272,15 @@ function ServerDetail({ view }: { view: McpServerView }) {
             on={server.workspaces}
             onChange={(workspaces) => void save({ ...server, workspaces })}
           />
+        </div>
+        <div className={cx(ROW, 'items-center')}>
+          <span className={SUB}>Off by default</span>
+          <Switch
+            label="Off by default"
+            on={!!server.off_by_default}
+            onChange={(off_by_default) => void save({ ...server, off_by_default })}
+          />
+          <span className={SUB}>Enable in individual threads from the MCP menu.</span>
         </div>
         <div className={cx(ROW, 'items-center')}>
           <span className={SUB}>Artifact pages</span>

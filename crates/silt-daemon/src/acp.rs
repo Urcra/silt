@@ -1096,6 +1096,9 @@ impl Core {
         let token = self.mint_run_token(thread, &workspace.id, project.as_deref(), reach.is_some()).await?;
         let run_token = token.clone();
         let policy = self.workspace_policy(workspace.id.as_str());
+        if let Some(choices) = &options.mcp_choices {
+            crate::mcp_servers::save_choices(&self.data_dir, &thread.to_string(), choices)?;
+        }
         if let Some(computer) = options.computer {
             self.set_computer(thread, computer).await?;
         }
@@ -1276,7 +1279,7 @@ impl Core {
                 args: crate::workspaces::computer_args(&thread.to_string(), computer, run.token),
                 env: mcp_env(&self.data_dir),
             }),
-            servers: if run.isolated { Vec::new() } else { self.agent_servers(run.workspace) }
+            servers: if run.isolated { Vec::new() } else { self.agent_servers(thread, run.workspace)? }
                 .into_iter()
                 .map(|name| {
                     let args = crate::mcp_servers::proxy_args(&name, run.token);

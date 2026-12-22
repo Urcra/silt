@@ -436,6 +436,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/agent/steer", post(agent_steer).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
         .route("/api/threads/{id}/agent/preset", post(agent_preset))
         .route("/api/threads/{id}/agent/sandbox", post(agent_sandbox))
+        .route("/api/threads/{id}/agent/mcp", get(thread_mcp).put(set_thread_mcp))
         .route("/api/threads/{id}/agent/computer", post(agent_computer))
         .route("/api/threads/{id}/agent/mode", post(agent_mode))
         .route("/api/threads/{id}/agent/setting", post(agent_setting))
@@ -3536,6 +3537,18 @@ async fn agent_sandbox(State(web): State<Web>, Path(thread): Path<String>, Json(
 #[derive(Deserialize)]
 struct ComputerBody {
     added: bool,
+}
+
+async fn thread_mcp(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::ThreadMcp { thread, choices: None }).await
+}
+
+async fn set_thread_mcp(
+    State(web): State<Web>,
+    Path(thread): Path<String>,
+    Json(choices): Json<std::collections::BTreeMap<String, bool>>,
+) -> HttpResponse {
+    ask(&web, Request::ThreadMcp { thread, choices: Some(choices) }).await
 }
 
 async fn agent_computer(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<ComputerBody>) -> HttpResponse {

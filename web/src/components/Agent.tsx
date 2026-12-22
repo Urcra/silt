@@ -1,3 +1,4 @@
+import { ThreadMcp } from './ThreadMcp'
 import { siltTool } from '../askCall'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from 'react'
@@ -1233,6 +1234,15 @@ export function AgentDock({
                 }
               : null
           }
+        />
+      )}
+      {!elsewhere && (live || agents.length > 0) && (
+        <ThreadMcp
+          key={thread}
+          thread={thread}
+          workspace={workspace}
+          busy={turning}
+          restart={live ? () => act(api.restartAgent(thread, runningId, { preset })) : undefined}
         />
       )}
       {!elsewhere && (live || agents.length > 0) && (

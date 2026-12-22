@@ -52,7 +52,8 @@ impl Core {
     /// The tools of server `name`, for a run in a workspace it's on in;
     /// listed off the event loop, as starting a server may take a while.
     pub(crate) async fn server_tools(&self, token: &str, name: &str, reply: oneshot::Sender<Response>) {
-        let server = match self.run_of(token).await.and_then(|(_, workspace, _)| self.agent_server(&workspace, name)) {
+        let server = match self.run_of(token).await.and_then(|(thread, workspace, _)| self.agent_server(thread, &workspace, name))
+        {
             Ok(server) => server,
             Err(error) => {
                 let _ = reply.send(to_response::<()>(Err(error)));
@@ -115,7 +116,7 @@ impl Core {
         input: Value,
     ) -> Result<(i64, Arc<watch::Sender<Option<Outcome>>>), CoreError> {
         let (thread, workspace, run_hash) = self.run_of(token).await?;
-        let server = self.agent_server(&workspace, name)?;
+        let server = self.agent_server(thread, &workspace, name)?;
         // Decided by the tools it listed last: one never listed is asked.
         let read_only = self.mcp_clients.read_only(&server.name, tool).await.unwrap_or(false);
         let request = ServerRequest {
@@ -186,6 +187,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         let request: ServerRequest =
             serde_json::from_str(&call.request).map_err(|_| CoreError::Invalid("this approval's call can't be read".into()))?;
+        let server = self.agent_server(call.thread, &call.workspace, &request.plugin)?;
         let until = match grant {
             None => None,
             Some(GrantScope::Always) => {
@@ -218,10 +220,6 @@ impl Core {
                 })
                 .await?;
         }
-        let server = crate::mcp_servers::servers(&self.data_dir)
-            .into_iter()
-            .find(|server| server.name == request.plugin)
-            .ok_or_else(|| CoreError::Invalid(format!("the MCP server {} isn't set up any more", request.plugin)))?;
         self.store.set_plugin_call(call.id, "running", None, Some(now)).await?;
         self.run_server_call(call.id, server, request, channel);
         self.announce(BusEvent::Approvals);

@@ -1,3 +1,4 @@
+import { useNewMcp } from './useNewMcp'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
@@ -59,6 +60,7 @@ export function NewChat() {
   const workspace = workspacesQuery.data?.workspaces?.find((view) => view.workspace.id === workspaceId)
   // The chat's own choice of Silt's sandbox, for the workspace it's in (ADR 0140).
   const [sandboxFor, setSandboxFor] = useState<{ workspace: string; choice: SandboxChoice | null }>()
+  const mcp = useNewMcp(workspace)
   const sandbox = sandboxFor && sandboxFor.workspace === workspace?.workspace.id ? sandboxFor.choice : null
   const agent =
     (chosenAgent && !agentRefused(workspace, chosenAgent) ? chosenAgent : undefined) ??
@@ -155,11 +157,13 @@ export function NewChat() {
           prompt: prompt.trim() ? prompt : null,
           attachments: attached,
           sandbox,
+          mcp_choices: mcp.choices,
           account: account ?? null,
         },
       )
       .then(
         (thread) => {
+          mcp.reset()
           if (!background && prompt.trim())
             addSending(
               thread,
@@ -234,6 +238,7 @@ export function NewChat() {
                     workspace={workspace}
                   />
                 )}
+                {!deepResearch && agents.length > 0 && mcp.chip}
                 {agents.length > 0 && (
                   <SandboxChip
                     scope="chat"

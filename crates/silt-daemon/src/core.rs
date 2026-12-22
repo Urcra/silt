@@ -2603,6 +2603,15 @@ impl Core {
                 Ok(thread) => to_response(self.set_sandbox(thread, sandbox).await),
                 Err(error) => Response::error(error),
             },
+            Request::ThreadMcp { thread, choices } => to_response(self.find_thread(&thread).and_then(|id| {
+                let id = id.to_string();
+                if let Some(choices) = choices {
+                    crate::mcp_servers::save_choices(&self.data_dir, &id, &choices)?;
+                    Ok(choices)
+                } else {
+                    crate::mcp_servers::choices(&self.data_dir, &id)
+                }
+            })),
             Request::AgentComputer { thread, added } => match self.find_thread(&thread) {
                 Ok(thread) => to_response(self.set_computer(thread, added).await),
                 Err(error) => Response::error(error),

@@ -188,11 +188,11 @@ impl Request {
             Self::DictationPlan { take: true, .. } => SendPrompts,
             Self::AgentSandbox { .. } | Self::CopilotSignIn { .. } => Machine,
             // As is a desktop for the agent, which can reach the person's own.
-            Self::AgentComputer { .. } => Machine,
+            Self::AgentComputer { .. } | Self::ThreadMcp { .. } => Machine,
             // Only the machine's own UI lets an agent drive its screen.
             Self::HostAnswer { .. } => Machine,
             Self::SetUpdateBranch { .. } | Self::SetUpdateSource { .. } => Machine,
-            Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) => Machine,
+            Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) || options.mcp_choices.is_some() => Machine,
             Self::AcpStart { .. }
             | Self::AcpStop { .. }
             | Self::AcpStopTask { .. }
