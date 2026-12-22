@@ -465,6 +465,42 @@ pub const QUDIKS_AGENT: &str = "qudiks-acp";
 /// Antigravity CLI's id, which speaks ACP itself.
 pub const ANTIGRAVITY_AGENT: &str = "antigravity-acp";
 
+/// The agents Silt may drive directly (ADR 0236), by their registry id,
+/// with the CLI each runs and how Silt speaks to it.
+const DIRECT: [(&str, &str, crate::Driver); 2] =
+    [(CODEX_AGENT, "codex", crate::Driver::CodexAppServer), (CLAUDE_AGENT, "claude", crate::Driver::ClaudeStreamJson)];
+
+/// How to start `agent` directly instead of through its ACP adapter, when
+/// its CLI is installed: the CLI on `PATH`, or the one `SILT_<CLI>_BIN`
+/// names. Both are driven directly by default; `SILT_DIRECT_AGENTS` picks
+/// which, as a comma-separated list such as `codex`, or `none` for their
+/// adapters. An agent of the person's own in `agents.json` under the same
+/// id runs as they configured it.
+pub fn direct(agent: &str, data_dir: &Path) -> Option<(crate::Driver, AgentCommand)> {
+    if custom(data_dir).iter().any(|own| own.id == agent) {
+        return None;
+    }
+    let chosen = std::env::var("SILT_DIRECT_AGENTS").unwrap_or_else(|_| "all".to_owned());
+    direct_in(agent, &chosen, |cli| {
+        let named = std::env::var(format!("SILT_{}_BIN", cli.to_ascii_uppercase())).ok().filter(|bin| !bin.is_empty());
+        named.or_else(|| {
+            silt_os::Programs::on(&silt_os::linux_path(&silt_os::program_path()))
+                .find(cli)
+                .map(|path| path.to_string_lossy().into_owned())
+        })
+    })
+}
+
+fn direct_in(agent: &str, chosen: &str, find: impl Fn(&str) -> Option<String>) -> Option<(crate::Driver, AgentCommand)> {
+    let (_, cli, driver) = DIRECT.iter().find(|(id, _, _)| *id == agent)?;
+    let wanted = chosen.split(',').map(str::trim).any(|name| name == *cli || name == agent || name == "all");
+    if !wanted {
+        return None;
+    }
+    let program = find(cli)?;
+    Some((*driver, AgentCommand { program, args: Vec::new(), env: Vec::new() }))
+}
+
 /// Silt's own agent on a local model, run as `silt agent local` by the
 /// `silt` program at `silt`.
 pub fn local_agent(silt: &Path) -> AgentInfo {
@@ -740,6 +776,26 @@ mod tests {
                 env: vec![("A".into(), "1".into())]
             }
         );
+    }
+
+    #[test]
+    fn an_agent_is_driven_directly_only_when_chosen_and_its_cli_is_found() {
+        let found = |cli: &str| Some(format!("/bin/{cli}"));
+        let (driver, command) = direct_in(CODEX_AGENT, "codex", found).expect("chosen and found");
+        assert_eq!((driver, command.program.as_str()), (crate::Driver::CodexAppServer, "/bin/codex"));
+        assert_eq!(direct_in(CLAUDE_AGENT, "all", found).map(|(driver, _)| driver), Some(crate::Driver::ClaudeStreamJson));
+        assert!(direct_in(CLAUDE_AGENT, "codex", found).is_none(), "not chosen");
+        assert!(direct_in(CODEX_AGENT, "none", found).is_none(), "their adapters chosen");
+        assert!(direct_in(CODEX_AGENT, "codex", |_| None).is_none(), "not installed");
+        assert!(direct_in(COPILOT_AGENT, "all", found).is_none(), "no direct driver");
+    }
+
+    #[test]
+    fn an_agent_of_the_persons_own_under_the_same_id_runs_as_configured() {
+        let dir = tempfile::tempdir().expect("dir");
+        let own = r#"[{"id": "claude-acp", "name": "My Claude", "command": "/opt/my-claude", "args": ["--acp"]}]"#;
+        std::fs::write(dir.path().join("agents.json"), own).expect("write");
+        assert!(direct(CLAUDE_AGENT, dir.path()).is_none());
     }
 
     #[test]

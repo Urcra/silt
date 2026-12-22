@@ -2,8 +2,11 @@
 //! (ADR 0005, ADR 0014): finding them in the ACP registry, starting one in
 //! a checkout, and relaying its session to the daemon over channels.
 
+mod claude_stream;
+mod codex_app;
 mod copilot;
 mod host;
+mod jsonl;
 mod modes;
 mod processes;
 mod prompt;
@@ -46,8 +49,8 @@ fn session_meta(start: &Start) -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub use host::{
-    AgentHandle, Command, Event, HostError, McpStart, Milestone, Permission, Question, QuestionChoice, QuestionField, Start,
-    StopReason, TaskNews, ToolImage, Update, start,
+    AgentHandle, Command, Driver, Event, HostError, McpStart, Milestone, Permission, Question, QuestionChoice, QuestionField,
+    Start, StopReason, TaskNews, ToolImage, Update, start,
 };
 pub use modes::{Choice, Modes, Setting, SlashCommand, built_in, plan_mode, presents_plans};
 pub use prompt::{Accepts, Attachment};
@@ -71,6 +74,7 @@ mod meta_tests {
             memory: memory.map(Into::into),
             instructions: instructions.map(str::to_owned),
             deny_read: Vec::new(),
+            driver: super::Driver::Acp,
         }
     }
 
