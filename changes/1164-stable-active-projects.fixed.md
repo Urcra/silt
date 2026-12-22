@@ -1,0 +1,1 @@
+- The sidebar keeps active projects at the top in alphabetical order so they stay in place as agents reply.
