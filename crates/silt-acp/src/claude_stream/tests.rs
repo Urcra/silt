@@ -335,6 +335,81 @@ fn a_steer_goes_into_the_turn_and_is_told_once_claude_code_takes_it_in() {
     assert_eq!(answer, "ok\n\nBANANA");
 }
 
+/// Claude Code takes a steer in only at the turn's next request. A turn of
+/// text alone has none, so Claude Code runs the steer as a turn of its own
+/// right after, which is what's told. Recorded from a story asked for with
+/// no tools, steered as it was written.
+#[test]
+fn a_steer_the_turn_ended_before_starts_a_turn_of_its_own() {
+    let mut session = session();
+    prompt(&mut session, "Write a story");
+    let fixture = include_str!("fixtures/steer_after.jsonl");
+    let mut said = read_all(&mut session, &fixture.lines().take(6).collect::<Vec<_>>().join("\n"));
+    let steer = sent(&session.command(Command::Steer("End the story with the word BANANA.".into())));
+    let uuid = steer[0]["uuid"].as_str().expect("an id").to_owned();
+    let rest = fixture.lines().skip(6).collect::<Vec<_>>().join("\n").replace("5deb1b62-d59e-45ae-8d07-fe13c26b3682", &uuid);
+    said.extend(read_all(&mut session, &rest));
+    let told: Vec<&Event> =
+        said.iter().filter(|event| matches!(event, Event::Steered { .. } | Event::TurnEnded { .. } | Event::Working)).collect();
+    assert!(
+        matches!(
+            told[..],
+            [
+                Event::TurnEnded { .. },
+                Event::Steered { outcome: crate::Steered::StartedNewTurn, .. },
+                Event::Working,
+                Event::TurnEnded { .. },
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// Claude Code holds a prompt that starts with `/` until the turn ends,
+/// however long, and sent to run at once, a command such as `/compact` or
+/// a custom one ends the work: the daemon sends it as the next prompt.
+#[test]
+fn a_command_steer_is_the_next_prompt() {
+    let mut session = session();
+    prompt(&mut session, "Run sleep 4 three times");
+    for text in ["/hello Ada", "  /compact", "/goals"] {
+        let out = session.command(Command::Steer(text.into()));
+        assert!(sent(&out).is_empty(), "not sent to Claude Code: {out:?}");
+        assert!(
+            matches!(&events(out)[..], [Event::Steered { text: said, outcome: crate::Steered::PromptRequired }] if said == text),
+            "{text}"
+        );
+    }
+}
+
+/// `/goal` is set at once and the work goes on toward it. Sent to run at
+/// once, Claude Code ends the request it came into and goes on: that
+/// request's end isn't the turn's. Recorded from three `sleep 4` calls,
+/// steered after the first.
+#[test]
+fn a_goal_steer_is_set_at_once_and_the_turn_goes_on() {
+    let mut session = session();
+    prompt(&mut session, "Run sleep 4 three times");
+    let fixture = include_str!("fixtures/goal.jsonl");
+    let mut said = read_all(&mut session, &fixture.lines().take(10).collect::<Vec<_>>().join("\n"));
+    let steer = sent(&session.command(Command::Steer("/goal the file a.txt says hi".into())));
+    assert_eq!(steer[0]["priority"], "now");
+    let uuid = steer[0]["uuid"].as_str().expect("an id").to_owned();
+    let rest = fixture.lines().skip(10).collect::<Vec<_>>().join("\n").replace("c2a79d37-b47c-4761-90b1-e319967416b6", &uuid);
+    said.extend(read_all(&mut session, &rest));
+    let told: Vec<&Event> =
+        said.iter().filter(|event| matches!(event, Event::Steered { .. } | Event::TurnEnded { .. } | Event::Working)).collect();
+    assert!(
+        matches!(
+            told[..],
+            [Event::Steered { outcome: crate::Steered::Injected, .. }, Event::TurnEnded { reason: StopReason::EndTurn }]
+        ),
+        "one turn, the goal in it: {told:?}"
+    );
+    let calls = updates(&said).iter().filter(|update| matches!(update, Update::ToolCall { .. })).count();
+    assert_eq!(calls, 4, "the first sleep, the goal's check and the two sleeps left");
+}
+
 #[test]
 fn a_cancel_interrupts_the_turn_and_stops_what_runs_beside_it() {
     let mut session = session();

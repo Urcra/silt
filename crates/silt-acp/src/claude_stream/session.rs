@@ -77,6 +77,26 @@ enum Asks {
     Question(Vec<(String, bool)>),
 }
 
+/// A steer sent to Claude Code. It takes one in at the turn's next request,
+/// after a tool's result; one the turn ended before, it runs as a turn of
+/// its own right after.
+#[derive(Debug)]
+struct Steer {
+    text: String,
+    /// The turn it was sent into still runs.
+    during: bool,
+    /// Sent to take effect at once: Claude Code ends the request it's in
+    /// and goes on with the steer, which isn't the turn's end.
+    now: bool,
+}
+
+impl Steer {
+    fn taken(self) -> Event {
+        let outcome = if self.during { crate::Steered::Injected } else { crate::Steered::StartedNewTurn };
+        Event::Steered { text: self.text, outcome }
+    }
+}
+
 /// A tool call Claude Code made, to read its result by.
 #[derive(Debug)]
 struct Call {
@@ -128,8 +148,8 @@ pub(super) struct Session {
     calls: HashMap<String, Call>,
     tasks: HashMap<String, Task>,
     plan: Plan,
-    /// Steers sent and not yet taken in: their text, and whether a turn ran.
-    steers: HashMap<String, (String, bool)>,
+    /// Steers sent and not yet taken in, by their message's id.
+    steers: HashMap<String, Steer>,
     /// The context the last of the agent's own requests used, and its model.
     context: Option<(String, u64)>,
     /// The request whose context was last told, as each of its blocks says it again.
@@ -241,9 +261,23 @@ impl Session {
                 }
                 out
             }
+            // Claude Code holds a command until the turn ends, however long.
+            // Sent to run at once, any but `/goal` would end the work, and
+            // `/goal` would end a permission or question the person has open,
+            // so it's the daemon's to send as the next prompt.
+            Command::Steer(text)
+                if text.trim_start().starts_with('/') && (command_name(&text) != Some(GOAL) || !self.waiting.is_empty()) =>
+            {
+                vec![event(Event::Steered { text, outcome: crate::Steered::PromptRequired })]
+            }
             Command::Steer(text) => {
-                let (message, uuid) = self.user_message(&text, &[]);
-                self.steers.insert(uuid, (text, self.working));
+                let (mut message, uuid) = self.user_message(&text, &[]);
+                // `/goal` is set at once, and the work goes on toward it.
+                let now = command_name(&text) == Some(GOAL) && self.working;
+                if now {
+                    message["priority"] = json!("now");
+                }
+                self.steers.insert(uuid, Steer { text, during: self.working, now });
                 vec![Out::Send(message)]
             }
             Command::Cancel | Command::Interrupt => {
@@ -636,9 +670,14 @@ impl Session {
     fn lifecycle(&mut self, message: &Value) -> Vec<Out> {
         let uuid = message.get("command_uuid").and_then(Value::as_str).unwrap_or_default();
         match message.get("state").and_then(Value::as_str) {
-            Some("started") => self.new_work(),
+            // A steer starts before the work it brings: as a turn of its own
+            // once its turn ended, this comes before Claude Code's echo of it.
+            Some("started") => {
+                let steered = self.steers.remove(uuid).map(|steer| event(steer.taken()));
+                steered.into_iter().chain(self.new_work()).collect()
+            }
             Some("cancelled" | "discarded" | "refused") => match self.steers.remove(uuid) {
-                Some((text, _)) => vec![event(Event::Steered { text, outcome: crate::Steered::Failed })],
+                Some(steer) => vec![event(Event::Steered { text: steer.text, outcome: crate::Steered::Failed })],
                 None => Vec::new(),
             },
             _ => Vec::new(),
@@ -648,9 +687,8 @@ impl Session {
     fn user(&mut self, message: &Value) -> Vec<Out> {
         if message.get("isReplay").and_then(Value::as_bool) == Some(true) {
             let uuid = message.get("uuid").and_then(Value::as_str).unwrap_or_default();
-            let Some((text, during)) = self.steers.remove(uuid) else { return Vec::new() };
-            let outcome = if during { crate::Steered::Injected } else { crate::Steered::StartedNewTurn };
-            return vec![event(Event::Steered { text, outcome })];
+            let Some(steer) = self.steers.remove(uuid) else { return Vec::new() };
+            return vec![event(steer.taken())];
         }
         let parent = parent_of(message);
         let blocks = message.get("message").and_then(|message| message.get("content")).and_then(Value::as_array);
@@ -826,6 +864,15 @@ impl Session {
         }
         let mut out = self.work();
         self.resulted = true;
+        let aborted = text("terminal_reason").is_some_and(|reason| reason.starts_with("aborted"));
+        // A steer sent to take effect at once ended the request it came
+        // into; the turn goes on with it.
+        let steered = aborted && !self.interrupted && self.steers.values().any(|steer| steer.now && steer.during);
+        if !steered {
+            for steer in self.steers.values_mut() {
+                steer.during = false;
+            }
+        }
         let mut ending = Vec::new();
         let rows = usage_rows(message.get("model_usage_since_last_result").or_else(|| message.get("modelUsage")));
         for (model, window) in windows(message.get("modelUsage")) {
@@ -838,8 +885,11 @@ impl Session {
             let size = window_of(&self.windows, model).unwrap_or(DEFAULT_WINDOW);
             ending.push(Event::Context { used: *used, size, speed: None });
         }
+        if steered {
+            out.extend(ending.into_iter().map(event));
+            return out;
+        }
         let failed = message.get("is_error").and_then(Value::as_bool) == Some(true);
-        let aborted = text("terminal_reason").is_some_and(|reason| reason.starts_with("aborted"));
         let reason = if aborted || (failed && self.interrupted) {
             StopReason::Cancelled
         } else if text("subtype") == Some("error_max_turns") {
@@ -876,6 +926,16 @@ impl Session {
 /// The tool Claude Code asks the person with, whose call and answer the
 /// daemon records itself, as it does any agent's question.
 const ASKS: &str = "AskUserQuestion";
+
+/// Claude Code's command that sets a goal it works toward, which it takes
+/// in at once while it works.
+const GOAL: &str = "goal";
+
+/// The command a prompt runs, by its name, if it starts with one.
+fn command_name(text: &str) -> Option<&str> {
+    let name = text.trim_start().strip_prefix('/')?.split_whitespace().next()?;
+    (!name.is_empty()).then_some(name)
+}
 
 /// The context window assumed until a result says the model's.
 const DEFAULT_WINDOW: u64 = 200_000;
