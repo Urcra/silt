@@ -4289,7 +4289,7 @@ pub(crate) fn spawn_agent(
     tokio::spawn(async move {
         // Codex and Claude Code, where chosen, run their own CLI with Silt
         // speaking its protocol instead of their ACP adapter (ADR 0236).
-        let direct = registry::direct(&info.id);
+        let direct = registry::direct(&info.id, &data_dir);
         let command = match &direct {
             Some((_, command)) => Ok(command.clone()),
             None => registry::command(&info, &data_dir).await,

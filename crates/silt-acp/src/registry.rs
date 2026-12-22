@@ -471,11 +471,16 @@ const DIRECT: [(&str, &str, crate::Driver); 2] =
     [(CODEX_AGENT, "codex", crate::Driver::CodexAppServer), (CLAUDE_AGENT, "claude", crate::Driver::ClaudeStreamJson)];
 
 /// How to start `agent` directly instead of through its ACP adapter, when
-/// that's chosen for it (`SILT_DIRECT_AGENTS`, a comma-separated list such
-/// as `codex,claude`, while the drivers aren't checked yet) and its CLI is
-/// installed: the CLI on `PATH`, or the one `SILT_<CLI>_BIN` names.
-pub fn direct(agent: &str) -> Option<(crate::Driver, AgentCommand)> {
-    let chosen = std::env::var("SILT_DIRECT_AGENTS").ok()?;
+/// its CLI is installed: the CLI on `PATH`, or the one `SILT_<CLI>_BIN`
+/// names. Both are driven directly by default; `SILT_DIRECT_AGENTS` picks
+/// which, as a comma-separated list such as `codex`, or `none` for their
+/// adapters. An agent of the person's own in `agents.json` under the same
+/// id runs as they configured it.
+pub fn direct(agent: &str, data_dir: &Path) -> Option<(crate::Driver, AgentCommand)> {
+    if custom(data_dir).iter().any(|own| own.id == agent) {
+        return None;
+    }
+    let chosen = std::env::var("SILT_DIRECT_AGENTS").unwrap_or_else(|_| "all".to_owned());
     direct_in(agent, &chosen, |cli| {
         let named = std::env::var(format!("SILT_{}_BIN", cli.to_ascii_uppercase())).ok().filter(|bin| !bin.is_empty());
         named.or_else(|| {
@@ -780,8 +785,17 @@ mod tests {
         assert_eq!((driver, command.program.as_str()), (crate::Driver::CodexAppServer, "/bin/codex"));
         assert_eq!(direct_in(CLAUDE_AGENT, "all", found).map(|(driver, _)| driver), Some(crate::Driver::ClaudeStreamJson));
         assert!(direct_in(CLAUDE_AGENT, "codex", found).is_none(), "not chosen");
+        assert!(direct_in(CODEX_AGENT, "none", found).is_none(), "their adapters chosen");
         assert!(direct_in(CODEX_AGENT, "codex", |_| None).is_none(), "not installed");
         assert!(direct_in(COPILOT_AGENT, "all", found).is_none(), "no direct driver");
+    }
+
+    #[test]
+    fn an_agent_of_the_persons_own_under_the_same_id_runs_as_configured() {
+        let dir = tempfile::tempdir().expect("dir");
+        let own = r#"[{"id": "claude-acp", "name": "My Claude", "command": "/opt/my-claude", "args": ["--acp"]}]"#;
+        std::fs::write(dir.path().join("agents.json"), own).expect("write");
+        assert!(direct(CLAUDE_AGENT, dir.path()).is_none());
     }
 
     #[test]
