@@ -44,8 +44,8 @@ Both protocols can be spoken from Rust:
 - **What's pinned.** A checked CLI range per agent replaces the adapter pin, kept where `registry-snapshot.json` keeps pins: the lowest version that works and the highest checked. The scheduled check (#314) bumps these ranges.
 - **Settings the vendor's protocol has, offered as an agent's settings.** Codex's context window is a setting like Copilot's context tier. It offers each model's default up to its `max_context_window`, applied through `thread/start`'s `config` (`model_context_window`).
 - **In steps:**
-  1. The drivers land opt-in while they aren't checked yet. `SILT_DIRECT_AGENTS=codex,claude` (or `all`) picks them, and nothing changes without it.
-  2. Once a driver passes ADR 0142's checks (`initialize`, steering mid-turn, cancel, a permission answered from Silt, subagents), the direct driver becomes the default for its agent. Its ACP adapter stays one release as a fallback, chosen per agent.
+  1. The drivers land as the default for Codex and Claude Code wherever their CLI is installed, so they're used and tested from the start. Without the CLI, Silt starts the ACP adapter as before. `SILT_DIRECT_AGENTS=none` goes back to the adapters, and a list such as `codex` drives only those directly.
+  2. Each driver is checked as ADR 0142 asks: `initialize`, steering mid-turn, cancel, a permission answered from Silt, subagents. Its ACP adapter stays as the fallback for one release after that, chosen per agent.
   3. Then the adapter goes, for that agent.
 
 ## Consequences
@@ -53,4 +53,4 @@ Both protocols can be spoken from Rust:
 - **Silt owns two protocol clients**, which move with the CLIs. The checked range contains that: a CLI past it runs marked "Not checked by Silt yet.", and below it Silt refuses with the version to update to.
 - **Claude Code's protocol isn't public.** A change to it can break the driver without notice. The range and the scheduled check catch it, and the ACP adapter stays as a fallback until the direct driver has run a release.
 - **Tests** speak each protocol with recorded sessions: Codex's app-server and Claude Code's stream-json, as `silt-fake-agent` does for ACP.
-- **No new UI for the driver itself** while it's opt-in. Settings the drivers add, such as Codex's context window, show where an agent's settings show.
+- **No new UI for the driver itself;** the variable is the way back while the adapters stay. Settings the drivers add, such as Codex's context window, show where an agent's settings show.
