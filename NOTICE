@@ -10,6 +10,10 @@ This product includes software derived from the following projects:
 
 - sum_tree (crates/silt-sumtree, see crates/silt-sumtree/LICENSE-APACHE), from Zed (https://github.com/zed-industries/zed),
   Copyright Zed Industries, Inc., licensed under the Apache License, Version 2.0.
+- The Claude Code driver (crates/silt-acp/src/claude_stream), which speaks Claude Code's stream-json and
+  control messages as ported from the Claude Agent SDK for Python
+  (https://github.com/anthropics/claude-agent-sdk-python), Copyright (c) 2025 Anthropic, PBC, under the
+  MIT License below.
 
 It embeds a snapshot of the Agent Client Protocol's agent registry
 (crates/silt-acp/registry-snapshot.json), from

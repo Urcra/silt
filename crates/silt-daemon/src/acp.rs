@@ -3358,7 +3358,7 @@ pub(crate) fn sandboxed(
         Some(sign_in::CopilotAuth::Session(token)) => Some(token.as_str()),
         _ => None,
     };
-    let prepared = crate::sandbox::prepare_agent(
+    let mut prepared = crate::sandbox::prepare_agent(
         &crate::sandbox::Run {
             data_dir,
             thread: &sandbox.thread,
@@ -3377,14 +3377,18 @@ pub(crate) fn sandboxed(
         },
         copilot,
     )?;
-    let all = prepared.command(&start.program, &start.args);
-    start.program = all[0].to_string_lossy().into_owned();
-    start.args = all[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     if let Some(mcp) = &mut start.mcp {
         mcp.env.extend(prepared.env.iter().filter(|(name, _)| name.starts_with("SILT_RUN_")).cloned());
     }
+    start.deny_read = std::mem::take(&mut prepared.own_sign_in);
+    // A direct driver's arguments carry the MCP servers and the denied files, as now set.
+    if start.driver != silt_acp::Driver::Acp {
+        *start = start.clone().for_driver(start.driver);
+    }
+    let all = prepared.command(&start.program, &start.args);
+    start.program = all[0].to_string_lossy().into_owned();
+    start.args = all[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     start.env = prepared.env;
-    start.deny_read = prepared.own_sign_in;
     if !prepared.missing.is_empty() {
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
@@ -4242,9 +4246,6 @@ pub(crate) fn spawn_agent(
         };
         start.program = program;
         start.args = args;
-        if let Some((driver, _)) = direct {
-            start = start.for_driver(driver);
-        }
         let workspace_env = std::mem::take(&mut start.env);
         // The registry's and the workspace's variables are meant for the agent;
         // the rest come from the daemon's own environment.
@@ -4256,6 +4257,10 @@ pub(crate) fn spawn_agent(
         if !isolated {
             start.memory = memory_folder(&info.id, &start.env, &start.cwd, &data_dir);
             start.instructions = everywhere_instructions(&info.id, &data_dir);
+        }
+        // Its arguments carry the memory and instructions, so they're made once those are known.
+        if let Some((driver, _)) = direct {
+            start = start.for_driver(driver);
         }
         // What answers the sandbox's relays, such as its gateway, for as
         // long as the agent runs.
