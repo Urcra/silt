@@ -580,6 +580,9 @@ export const api = {
   setPageConnectors: (connectors: McpServer[]) => request<unknown>('PUT', '/api/page-connectors', connectors),
   importPageConnectors: () => request<McpServer[]>('POST', '/api/page-connectors/import'),
   /** MCP servers for agents and pages (ADR 0224). */
+  threadMcp: (id: string) => request<Record<string, boolean>>('GET', `${thread(id)}/agent/mcp`),
+  setThreadMcp: (id: string, choices: Record<string, boolean>) =>
+    request<Record<string, boolean>>('PUT', `${thread(id)}/agent/mcp`, choices),
   mcpServers: () => request<McpServerView[]>('GET', '/api/mcp-servers'),
   /** Adds `server`, or changes the one named `previous` into it. */
   putMcpServer: (server: McpServer, previous?: string) =>

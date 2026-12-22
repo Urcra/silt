@@ -65,6 +65,10 @@ pub struct McpServer {
     /// one; none until the person picks.
     #[serde(default)]
     pub workspaces: Vec<String>,
+    /// Require an explicit choice in each thread within those workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub off_by_default: Option<bool>,
     /// What an agent's call of each tool does, by name. A tool not named is
     /// allowed when the server marks it as only reading, and asked
     /// otherwise: its annotations set the default, never more.
@@ -283,10 +287,52 @@ pub fn servers(data_dir: &Path) -> Vec<McpServer> {
 /// The names of the servers whose tools agents in `workspace` get: on in
 /// it, and allowed by the rules in effect there, an org's with its own.
 pub fn on_in(data_dir: &Path, workspace: &str, policy: Option<&silt_workspace::Policy>) -> Vec<String> {
+    selected(data_dir, workspace, policy, &BTreeMap::new())
+}
+
+fn choice_file(data_dir: &Path, thread: &str) -> Result<PathBuf, CoreError> {
+    if thread.is_empty() || !thread.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(CoreError::Invalid(format!("no thread {thread}")));
+    }
+    Ok(data_dir.join("thread-mcp").join(format!("{thread}.json")))
+}
+
+pub(crate) fn choices(data_dir: &Path, thread: &str) -> Result<BTreeMap<String, bool>, CoreError> {
+    match std::fs::read(choice_file(data_dir, thread)?) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| CoreError::Invalid(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn save_choices(data_dir: &Path, thread: &str, choices: &BTreeMap<String, bool>) -> Result<(), CoreError> {
+    let path = choice_file(data_dir, thread)?;
+    std::fs::create_dir_all(data_dir.join("thread-mcp"))?;
+    let bytes = serde_json::to_vec(choices).map_err(|error| CoreError::Invalid(error.to_string()))?;
+    write_atomically(&path, &bytes)
+}
+
+/// A thread can only choose among servers its workspace permits.
+pub fn for_thread(
+    data_dir: &Path,
+    thread: &str,
+    workspace: &str,
+    policy: Option<&silt_workspace::Policy>,
+) -> Result<Vec<String>, CoreError> {
+    Ok(selected(data_dir, workspace, policy, &choices(data_dir, thread)?))
+}
+
+fn selected(
+    data_dir: &Path,
+    workspace: &str,
+    policy: Option<&silt_workspace::Policy>,
+    choices: &BTreeMap<String, bool>,
+) -> Vec<String> {
     let allowed = |name: &str| policy.and_then(|policy| policy.connectors.as_ref()).is_none_or(|only| only.contains(name));
     servers(data_dir)
         .into_iter()
         .filter(|server| server.on_in(workspace) && agent_name_ok(&server.name) && allowed(&server.name))
+        .filter(|server| choices.get(&server.name).copied().unwrap_or(server.off_by_default != Some(true)))
         .map(|server| server.name)
         .collect()
 }
@@ -670,16 +716,20 @@ pub fn proxy_args(name: &str, token: &str) -> Vec<String> {
 impl Core {
     /// The servers whose tools agents in `workspace` get: on in it, and
     /// not refused by its rules or its org's.
-    pub(crate) fn agent_servers(&self, workspace: &silt_workspace::Workspace) -> Vec<String> {
-        on_in(&self.data_dir, workspace.id.as_str(), Some(&self.effective_policy(workspace)))
+    pub(crate) fn agent_servers(
+        &self,
+        thread: silt_types::ThreadId,
+        workspace: &silt_workspace::Workspace,
+    ) -> Result<Vec<String>, CoreError> {
+        for_thread(&self.data_dir, &thread.to_string(), workspace.id.as_str(), Some(&self.effective_policy(workspace)))
     }
 
     /// Server `name`, when agents in `workspace` may reach it.
-    pub(crate) fn agent_server(&self, workspace: &str, name: &str) -> Result<McpServer, CoreError> {
+    pub(crate) fn agent_server(&self, thread: silt_types::ThreadId, workspace: &str, name: &str) -> Result<McpServer, CoreError> {
         let id = silt_workspace::WorkspaceId::new(workspace).map_err(|error| CoreError::Invalid(error.to_string()))?;
         let workspace = self.workspaces().get(&id).cloned().ok_or_else(|| CoreError::Invalid(format!("no workspace {id}")))?;
-        if !self.agent_servers(&workspace).iter().any(|on| on == name) {
-            return Err(CoreError::Invalid(format!("the MCP server {name} isn't on in this run's workspace")));
+        if !self.agent_servers(thread, &workspace)?.iter().any(|on| on == name) {
+            return Err(CoreError::Invalid(format!("the MCP server {name} isn't on in this thread")));
         }
         servers(&self.data_dir)
             .into_iter()
@@ -810,6 +860,29 @@ mod tests {
         let refused = set_servers(dir.path(), &[server("pages only", &["personal"])]).expect_err("a name agents can't take");
         assert!(refused.to_string().contains("letters, digits, - and _"), "{refused}");
         assert!(set_servers(dir.path(), &[server("silt", &["personal"])]).is_err(), "Silt's own server's name stays Silt's");
+    }
+
+    #[test]
+    fn thread_choices_override_defaults_within_workspace_rules() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = dir.path();
+        let server = |name: &str, off_by_default| McpServer {
+            name: name.into(),
+            url: Some(format!("https://{name}.example/mcp")),
+            workspaces: vec!["personal".into()],
+            off_by_default,
+            ..McpServer::default()
+        };
+        set_servers(data, &[server("docs", None), server("orca", Some(true))]).expect("servers");
+        let overrides = BTreeMap::from([("docs".into(), false), ("orca".into(), true)]);
+        save_choices(data, "print", &overrides).expect("save");
+        assert_eq!(for_thread(data, "print", "personal", None).expect("print"), ["orca"]);
+        assert_eq!(for_thread(data, "other", "personal", None).expect("other"), ["docs"]);
+        assert!(for_thread(data, "print", "work", None).expect("work").is_empty());
+        let org = silt_workspace::Policy { connectors: Some(Default::default()), ..Default::default() };
+        assert!(for_thread(data, "print", "personal", Some(&org)).expect("org").is_empty());
+        save_choices(data, "print", &BTreeMap::new()).expect("reset");
+        assert_eq!(for_thread(data, "print", "personal", None).expect("defaults"), ["docs"]);
     }
 
     #[test]

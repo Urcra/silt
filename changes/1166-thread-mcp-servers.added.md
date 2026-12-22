@@ -1,0 +1,1 @@
+- Choose [MCP servers](docs/guide/plugins.md#mcp-servers) in the composer for a new or existing thread. Set a server to **Off by default** to load its tools only in threads where you enable it.

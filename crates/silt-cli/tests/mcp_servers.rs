@@ -170,6 +170,17 @@ fn an_agent_gets_a_servers_tools_under_its_name_through_silt() {
     assert_eq!(refused[0]["result"]["isError"], true, "{}", refused[0]);
     assert!(text(&refused[0]).contains("never"), "{}", refused[0]);
 
+    let running = after(&args(&listed["silt"]), "--thread");
+    let path = format!("/api/threads/{running}/agent/mcp");
+    laptop.web("PUT", &path, Some(json!({"history": false})));
+    assert_eq!(laptop.web("GET", &path, None), json!({"history": false}));
+    let off = exchange(&laptop, &proxy, &[json!({"method": "tools/list"}), call("silt_history_read", json!({}))]);
+    assert_eq!(off[0]["result"]["tools"], json!([]), "{}", off[0]);
+    assert_eq!(off[1]["result"]["isError"], true, "{}", off[1]);
+    laptop.web("PUT", &path, Some(json!({})));
+    let restored = exchange(&laptop, &proxy, &[json!({"method": "tools/list"})]);
+    assert_eq!(restored[0]["result"]["tools"], json!(tools));
+
     // Turned off in the workspace, a run that started with it gets no tools.
     laptop.silt(&["mcp-server", "disable", "history", "--workspace", "Default"]);
     let off = exchange(&laptop, &proxy, &[json!({"method": "tools/list"}), call("silt_history_read", json!({}))]);

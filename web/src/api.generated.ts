@@ -1758,6 +1758,10 @@ pages: { [key in string]: boolean },
  */
 workspaces: Array<string>, 
 /**
+ * Require an explicit choice in each thread within those workspaces.
+ */
+off_by_default?: boolean, 
+/**
  * What an agent's call of each tool does, by name. A tool not named is
  * allowed when the server marks it as only reading, and asked
  * otherwise: its annotations set the default, never more.
@@ -2878,6 +2882,10 @@ sandbox: SandboxChoice | null,
  * it chose before, else none, when unset (ADR 0161).
  */
 computer: boolean | null, 
+/**
+ * Per-server overrides for this thread on this machine.
+ */
+mcp_choices?: { [key in string]: boolean }, 
 /**
  * Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
  */

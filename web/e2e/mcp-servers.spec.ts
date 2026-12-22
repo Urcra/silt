@@ -18,6 +18,7 @@ test('Settings › Plugins adds a local MCP server, sets a tool’s rule on its 
   await expect(adding).toContainText('It can read your files and reach anything you can')
   await adding.getByRole('button', { name: 'Start it and list its tools' }).click()
   await expect(adding.getByLabel('its tools')).toContainText('silt_history_search')
+  await adding.getByRole('switch', { name: 'Off by default' }).click()
   await adding.getByRole('button', { name: 'Add history' }).click()
   await expect(adding).toBeHidden()
 
@@ -26,7 +27,9 @@ test('Settings › Plugins adds a local MCP server, sets a tool’s rule on its 
   await expect(row).toContainText('runs as you')
   await expect(row.getByRole('button', { pressed: true })).toHaveCount(1)
 
-  await row.getByRole('link', { name: 'history' }).click()
+  await expect(row.getByText('Off by default')).toBeVisible()
+  await row.getByRole('link', { name: 'Settings for history' }).click()
+  await expect(page.getByRole('switch', { name: 'Off by default' })).toBeChecked()
   const tools = page.getByRole('region', { name: 'Tools' })
   const rule = tools.getByLabel('silt_history_search: when an agent calls it')
   await expect(rule).toHaveValue('allow')

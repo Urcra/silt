@@ -91,6 +91,7 @@ export const keys = {
   // Apart from `plugins`, so a change to one doesn't ask every repository again.
   pluginUpdates: ['pluginUpdates'] as const,
   pluginActivity: (id: string) => ['pluginActivity', id] as const,
+  threadMcp: (thread: string) => ['thread-mcp', thread] as const,
   mcpServers: ['mcp-servers'] as const,
   // Apart from `mcp-servers`: listing a server's tools starts it, so a change to the list mustn't start every one.
   mcpTools: (name: string) => ['mcp-tools', name] as const,

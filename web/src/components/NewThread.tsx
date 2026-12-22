@@ -1,3 +1,4 @@
+import { useNewMcp } from './useNewMcp'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AgentMark } from './AgentMark'
 import { offeredOn, pickAccount, useAccounts } from '../accounts'
@@ -984,6 +985,7 @@ export function NewThread() {
     choice: SandboxChoice | null
   }>()
   const [deepResearch, setDeepResearch] = useState<DeepResearchConfig | null>(null)
+  const mcp = useNewMcp(workspace)
   const sandbox = sandboxFor && sandboxFor.workspace === workspace?.workspace.id ? sandboxFor.choice : null
   // Computer use, for the workspace it was added in, while its rules allow it (ADR 0161).
   const [computerIn, setComputerIn] = useState<string | null>(null)
@@ -1153,12 +1155,14 @@ export function NewThread() {
           plan: false,
           attachments: attached,
           sandbox,
+          mcp_choices: mcp.choices,
           computer: computer || null,
           account: account ?? null,
         },
       )
       .then(
         (thread) => {
+          mcp.reset()
           // The agent takes the first prompt once it's up, seconds later; the thread shows it as sent meanwhile.
           if (!background && prompt.trim())
             addSending(
@@ -1265,6 +1269,7 @@ export function NewThread() {
                       workspace={workspace}
                     />
                   )}
+                  {!deepResearch && agents.length > 0 && mcp.chip}
                   {agents.length > 0 && (
                     <SandboxChip
                       workspace={workspace}

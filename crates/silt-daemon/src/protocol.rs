@@ -1931,6 +1931,10 @@ pub enum Request {
         thread: String,
         added: bool,
     },
+    ThreadMcp {
+        thread: String,
+        choices: Option<std::collections::BTreeMap<String, bool>>,
+    },
     /// Interrupts the agent's turn to tell it `text`, with files.
     AcpSteer {
         thread: String,
@@ -4003,6 +4007,9 @@ pub struct StartOptions {
     /// Whether the thread has computer use, kept for its later runs; what
     /// it chose before, else none, when unset (ADR 0161).
     pub computer: Option<bool>,
+    /// Per-server overrides for this thread on this machine.
+    #[cfg_attr(test, ts(optional))]
+    pub mcp_choices: Option<std::collections::BTreeMap<String, bool>>,
     /// Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
     pub title: Option<String>,
     /// Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).

@@ -49,9 +49,12 @@ shows the commits since, and asks you to agree to what it adds; `--yes` agrees. 
 `silt plugin remove <id>` removes a plugin and what it kept. Silt's own can only be turned off, and an org's stay as its policy says.
 
 ## MCP servers
-An MCP server you set up in Silt gives its tools to every agent Silt starts in the workspaces you turn it on in, sandboxed or not, under the server's own name: Blender's tools read as `mcp__blender__…` to Claude Code, Codex, Gemini, Antigravity, Copilot and OpenCode alike. Silt runs the server on this machine and each call goes through it, so a token the server needs stays in this machine's keyring and never reaches an agent.
+By default, an MCP server you set up in Silt gives its tools to every agent Silt starts in the workspaces you turn it on in, sandboxed or not, under the server's own name: Blender's tools read as `mcp__blender__…` to Claude Code, Codex, Gemini, Antigravity, Copilot and OpenCode alike. Silt runs the server on this machine and each call goes through it, so a token the server needs stays in this machine's keyring and never reaches an agent.
 
 **Settings › Plugins › MCP servers** lists them, each with how it's signed in, its tools and the workspaces it's on in, which its chips turn on and off.
+
+For a server you use occasionally, open its settings, select the workspaces where you need it and turn on **Off by default**. In a new or existing chat or project thread, open **MCP** in the composer to choose servers. The number shows how many are on. **Use defaults** clears this thread’s choices on this machine. Turning a server off blocks new calls immediately. Choose **Restart agent** to refresh a running agent’s tool list after a change.
+
 - **Add a server** takes a URL or the command that starts one, and a name. Silt asks a URL what it needs: nothing, a token, which it keeps in the keyring, or signing in, which opens the service's page in your browser and waits until you're back. A command asks where it runs: in its own sandbox, reaching only the hosts you name, or as you, outside the sandbox, where Silt has no sandbox the only choice. Then it lists the server's tools, each allowed, asked or never, and you pick its workspaces, the one you're in to start with.
 - **Import from your agents** lists the servers Claude Code's, Antigravity's, Gemini's, Codex's and Copilot's configuration names, and **Use in Silt** adds one the same way, its secrets left where they are.
 - **A server's page** shows its sign-in, with **Sign out** or **Sign in again** when it expired, how agents see it, each tool's rule and which tools pages may use, and **Remove**.
