@@ -147,9 +147,55 @@ fn slash_commands_run_as_claude_code_s_own() {
         .collect();
     assert_eq!(
         contexts,
-        [32_557, 10_068, 10_068, 10_068],
-        "/hello's turn, the compaction's and its turn's, then /context's, whose synthetic message used none"
+        [32_555, 32_555, 10_068, 10_068, 10_068],
+        "/hello's request and its turn's end, the compaction's and its turn's, then /context's, whose synthetic message used none"
     );
+}
+
+/// The context is told as each of the agent's own requests starts, not
+/// only as the turn ends, as Claude's adapter told it after each request;
+/// a subagent's requests aren't the session's context. Recorded from a turn
+/// of three requests that left a subagent in the background, and the turn
+/// its end woke.
+#[test]
+fn the_context_is_told_as_each_of_the_agent_s_requests_starts() {
+    let args = vec![format!("--session-id={SESSION}")];
+    let (mut session, _) = Session::new(PathBuf::from("/tmp/claude-ctx-repo"), &args, "claude".to_owned());
+    let answer: Value = serde_json::from_str(include_str!("fixtures/initialize.json")).expect("json");
+    let opened = session.read(&answer);
+    let asked = sent(&opened);
+    let window = asked.iter().find(|line| line["request"]["subtype"] == "get_context_usage").expect("the window asked for");
+    // Claude Code answers it without a request to the model.
+    let told = events(session.read(&json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": window["request_id"],
+        "response": {"model": "claude-haiku-5-5", "totalTokens": 27_417, "rawMaxTokens": 1_000_000},
+    }})));
+    assert!(told.is_empty(), "nothing to tell before a request: {told:?}");
+    prompt(&mut session, "Run echo one, then an Agent");
+    let said = read_all(&mut session, include_str!("fixtures/context.jsonl"));
+    let contexts: Vec<(u64, u64)> = said
+        .iter()
+        .filter_map(|event| match event {
+            Event::Context { used, size, .. } => Some((*used, *size)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        [
+            (32_039, 1_000_000),
+            (32_143, 1_000_000),
+            (32_664, 1_000_000),
+            // The turn's end tells it again; the subagent's 19,072 and 22,524 aren't told.
+            (32_664, 1_000_000),
+            (33_412, 1_000_000),
+            (33_412, 1_000_000),
+        ],
+        "each request's prompt once, as Claude Code's /context counts it"
+    );
+    let first_text = said.iter().position(|event| matches!(event, Event::Update(_))).expect("updates");
+    let first_context = said.iter().position(|event| matches!(event, Event::Context { .. })).expect("context");
+    assert!(first_context < first_text, "told as the request starts");
 }
 
 #[test]
@@ -176,7 +222,7 @@ fn a_tool_call_is_announced_once_with_its_input_and_ends_with_its_output() {
     assert!(
         matches!(end, [
             Event::TurnUsage { output: 102, cache_read: 45_519, by_model, .. },
-            Event::Context { used: 32_162, size: 1_000_000, .. },
+            Event::Context { used: 32_158, size: 1_000_000, .. },
             Event::TurnEnded { reason: StopReason::EndTurn },
         ] if by_model[0].model == "claude-haiku-5-5"),
         "{end:#?}"

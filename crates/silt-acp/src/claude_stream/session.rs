@@ -52,6 +52,8 @@ enum Asked {
     },
     /// Interrupts and task stops, whose answers say nothing more.
     Quiet,
+    /// `get_context_usage`, for the model's context window before a result says it.
+    Window,
 }
 
 /// A permission or question waiting on the person, with what answering it
@@ -130,6 +132,8 @@ pub(super) struct Session {
     steers: HashMap<String, (String, bool)>,
     /// The context the last of the agent's own requests used, and its model.
     context: Option<(String, u64)>,
+    /// The request whose context was last told, as each of its blocks says it again.
+    context_call: Option<String>,
     /// The commands Claude Code last listed, and those its `init` says work
     /// only in its own terminal.
     listed: Value,
@@ -167,6 +171,7 @@ impl Session {
             plan: Plan::default(),
             steers: HashMap::new(),
             context: None,
+            context_call: None,
             windows: HashMap::new(),
             listed: Value::Null,
             terminal: Vec::new(),
@@ -355,12 +360,18 @@ impl Session {
                 vec![event(Event::Refused(format!("Claude Code kept its setting: {error}")))]
             }
             (Asked::Setting { id, value }, None) => {
+                let model = id == "model";
                 if let Some(setting) = self.settings.iter_mut().find(|setting| setting.id == id) {
                     setting.current = value;
                 }
-                vec![event(Event::Settings(self.settings.clone()))]
+                let mut out = vec![event(Event::Settings(self.settings.clone()))];
+                if model {
+                    out.push(self.ask_window());
+                }
+                out
             }
-            (Asked::Quiet, _) => return Vec::new(),
+            (Asked::Window, None) => return self.window(answer),
+            (Asked::Quiet | Asked::Window, _) => return Vec::new(),
         };
         self.changing = self.changing.saturating_sub(1);
         if self.changing == 0 {
@@ -398,7 +409,48 @@ impl Session {
                 steers: true,
             }),
             event(Event::Commands(commands)),
+            self.ask_window(),
         ]
+    }
+
+    /// Asks Claude Code the context window of the model it runs on, which
+    /// it answers without a request to the model.
+    fn ask_window(&mut self) -> Out {
+        self.ask(Asked::Window, json!({"subtype": "get_context_usage", "detail": "summary"}))
+    }
+
+    /// The model's window, as `get_context_usage` answers it; the context,
+    /// once more, if it was told against another.
+    fn window(&mut self, answer: &Value) -> Vec<Out> {
+        let model = answer.get("model").and_then(Value::as_str);
+        let size = answer.get("rawMaxTokens").and_then(Value::as_u64).filter(|size| *size > 0);
+        let (Some(model), Some(size)) = (model, size) else { return Vec::new() };
+        let before = window_of(&self.windows, model);
+        self.windows.insert(model.to_owned(), size);
+        match &self.context {
+            Some((running, used)) if running == model && before != Some(size) => {
+                vec![event(Event::Context { used: *used, size, speed: None })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The context the agent's own request `call` used, told once a request:
+    /// its prompt, as Claude Code's `/context` counts it. A local command's
+    /// output, such as `/context`'s, comes from a `<synthetic>` model and
+    /// used none.
+    fn called(&mut self, call: &str, model: Option<&str>, usage: Option<&Value>) -> Vec<Out> {
+        let (Some(model), Some(usage)) = (model.filter(|model| !model.starts_with('<')), usage) else { return Vec::new() };
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].map(count).iter().sum();
+        let same = self.context_call.as_deref() == Some(call) && self.context.as_ref().is_some_and(|(_, told)| *told == used);
+        if same || used == 0 {
+            return Vec::new();
+        }
+        self.context_call = Some(call.to_owned());
+        self.context = Some((model.to_owned(), used));
+        let size = window_of(&self.windows, model).unwrap_or(DEFAULT_WINDOW);
+        vec![event(Event::Context { used, size, speed: None })]
     }
 
     /// The agent's mode is `mode` now: said if it changed.
@@ -682,14 +734,8 @@ impl Session {
                 // Claude Code's own words for a failed request, which its result says again.
                 return out;
             }
-            // A local command's output, such as `/context`'s, comes from a
-            // `<synthetic>` model that used no context.
-            let model = body.get("model").and_then(Value::as_str).filter(|model| !model.starts_with('<'));
-            if let (Some(usage), Some(model)) = (body.get("usage"), model) {
-                let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-                let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"].map(count);
-                self.context = Some((model.to_owned(), used.iter().sum()));
-            }
+            let call = body.get("id").and_then(Value::as_str).unwrap_or_default();
+            out.extend(self.called(call, body.get("model").and_then(Value::as_str), body.get("usage")));
         }
         let message_id = body.get("id").and_then(Value::as_str).unwrap_or_default();
         for block in body.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -731,6 +777,13 @@ impl Session {
         let parent = parent_of(message);
         let mut out = if parent.is_none() { self.new_work() } else { Vec::new() };
         let streamed = message.get("event").unwrap_or(&Value::Null);
+        // A request's start says what its prompt used, long before its first block ends.
+        if parent.is_none() && streamed.get("type").and_then(Value::as_str) == Some("message_start") {
+            let started = streamed.get("message").unwrap_or(&Value::Null);
+            let call = started.get("id").and_then(Value::as_str).unwrap_or_default();
+            out.extend(self.called(call, started.get("model").and_then(Value::as_str), started.get("usage")));
+            return out;
+        }
         if streamed.get("type").and_then(Value::as_str) != Some("content_block_delta") {
             return out;
         }
