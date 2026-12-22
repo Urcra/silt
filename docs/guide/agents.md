@@ -23,6 +23,8 @@ In the app, the agent chip under the prompt box picks one, with its model and ho
   [{"id": "my-agent", "name": "My agent", "command": "/usr/local/bin/my-agent", "args": ["--acp"], "env": {"MY_AGENT_MODE": "fast"}}]
   ```
 
+The models, modes and settings the chip offers for an agent are those it listed when it last ran here, started as a thread starts it. Opening the picker asks an agent again in the background, behind what it shows, when that was over a day ago or when it now runs another way, as after you update its CLI; the picker updates once it answers.
+
 Agents get only part of the daemon's environment:
 - what tools need, such as `PATH`, `HOME` and the locale, plus proxy and certificate settings;
 - their own vendor's variables: `ANTHROPIC_*` for Claude, `OPENAI_*` for Codex, and `QUDIKS_*` besides for Qudiks, `GEMINI_*` and `GOOGLE_*` for Gemini, and `AGY_*` and `ANTIGRAVITY_*` besides for Antigravity, `GITHUB_*` and `GH_*` for Copilot.
