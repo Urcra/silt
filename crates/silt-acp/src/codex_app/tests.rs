@@ -101,6 +101,12 @@ async fn opened() -> (Codex, mpsc::UnboundedSender<Command>, mpsc::UnboundedRece
     let thread =
         codex.answer("thread/start", json!({"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "reasoningEffort": "low"})).await;
     let ready = next(&mut received).await;
+    let skills = json!({"data": [{"cwd": "/work", "errors": [], "skills": [
+        {"name": "pineapple", "description": "Answers PINEAPPLE.", "path": "/codex/skills/pineapple/SKILL.md", "scope": "user", "enabled": true}
+    ]}]});
+    assert_eq!(codex.answer("skills/list", skills).await, json!({"cwds": ["/work"]}));
+    let Event::Commands(offered) = next(&mut received).await else { panic!("the commands") };
+    assert!(offered.iter().any(|command| command.name == "goal") && offered.iter().any(|command| command.name == "$pineapple"));
     (codex, commands, received, ready, thread)
 }
 
@@ -221,5 +227,100 @@ async fn a_cancel_ends_the_command_its_turn_left_running_and_an_interrupt_keeps_
     }
     // The interrupt ended nothing: the next request is the next turn.
     commands.send(Command::Prompt { text: "again".into(), attachments: Vec::new() }).expect("sent");
+    codex.asked("turn/start").await;
+}
+
+#[tokio::test]
+async fn a_command_runs_instead_of_going_as_text() {
+    let (mut codex, commands, mut events, _ready, _thread) = opened().await;
+    let prompt = |text: &str| Command::Prompt { text: text.into(), attachments: Vec::new() };
+
+    // A goal Codex works on: said, then Codex's own turn.
+    commands.send(prompt("/goal ship it")).expect("sent");
+    let set = codex.answer("thread/goal/set", json!({"goal": {"objective": "ship it", "status": "active"}})).await;
+    assert_eq!(set, json!({"threadId": "t1", "objective": "ship it", "status": "active", "origin": "user"}));
+    assert!(matches!(next(&mut events).await, Event::Working));
+    assert!(matches!(next(&mut events).await, Event::Update(Update::AgentText(said)) if said.starts_with("Goal: ship it")));
+    codex.say(json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "g1"}}}));
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "g1", "status": "completed"}}}));
+    assert!(matches!(next(&mut events).await, Event::TurnEnded { reason: StopReason::EndTurn }));
+
+    // One answered here is a turn of its own.
+    commands.send(prompt("/goal clear")).expect("sent");
+    codex.answer("thread/goal/clear", json!({"cleared": true})).await;
+    assert!(matches!(next(&mut events).await, Event::Working));
+    assert!(matches!(next(&mut events).await, Event::Update(Update::AgentText(said)) if said == "Goal cleared."));
+    assert!(matches!(next(&mut events).await, Event::TurnEnded { .. }));
+
+    // A skill goes with the prompt.
+    commands.send(prompt("/$pineapple which fruit?")).expect("sent");
+    let turn = codex.answer("turn/start", json!({"turn": {"id": "u1"}})).await;
+    assert_eq!(
+        turn["input"],
+        json!([
+            {"type": "text", "text": "$pineapple which fruit?", "text_elements": []},
+            {"type": "skill", "name": "pineapple", "path": "/codex/skills/pineapple/SKILL.md"}
+        ])
+    );
+    assert!(matches!(next(&mut events).await, Event::Working));
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}));
+    assert!(matches!(next(&mut events).await, Event::TurnEnded { .. }));
+
+    // `/compact` runs Codex's compaction, a turn Codex starts.
+    commands.send(prompt("/compact")).expect("sent");
+    assert!(matches!(next(&mut events).await, Event::Working));
+    let (id, params) = codex.asked("thread/compact/start").await;
+    assert_eq!(params, json!({"threadId": "t1"}));
+    codex.say(json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "c1"}}}));
+    codex.say(json!({"id": id, "result": {}}));
+    assert!(matches!(next(&mut events).await, Event::Update(Update::AgentText(_))));
+    codex.say(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "c1", "status": "completed"}}}));
+    assert!(matches!(next(&mut events).await, Event::TurnEnded { reason: StopReason::EndTurn }));
+}
+
+#[tokio::test]
+async fn a_window_codex_runs_a_turn_on_otherwise_than_chosen_is_applied_again() {
+    let (mut codex, commands, mut events, _ready, _thread) = opened().await;
+    let usage = |turn: &str, window: u64| {
+        json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t1", "turnId": turn, "tokenUsage": {
+            "total": {"totalTokens": 100}, "last": {"totalTokens": 100}, "modelContextWindow": window}}})
+    };
+    let applied = async |codex: &mut Codex| {
+        codex.answer("thread/unsubscribe", json!({"status": "unsubscribed"})).await;
+        codex.answer("thread/loaded/list", json!({"data": []})).await;
+        let resumed = codex.answer("thread/resume", json!({"thread": {"id": "t1"}})).await;
+        assert_eq!(resumed["config"]["model_context_window"], json!(872_000));
+    };
+    commands.send(Command::SetSetting { id: "context_window".into(), value: "872000".into() }).expect("sent");
+    assert!(matches!(next(&mut events).await, Event::Settings(_)));
+    for (turn, window) in [("u1", 828_400), ("u2", 258_400)] {
+        commands.send(Command::Prompt { text: "go".into(), attachments: Vec::new() }).expect("sent");
+        if turn == "u1" {
+            applied(&mut codex).await;
+        }
+        codex.answer("turn/start", json!({"turn": {"id": turn}})).await;
+        assert!(matches!(next(&mut events).await, Event::Working));
+        codex.say(usage(turn, window));
+        codex.say(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": turn, "status": "completed"}}}));
+        assert!(matches!(next(&mut events).await, Event::Context { size, .. } if size == window));
+        while !matches!(next(&mut events).await, Event::TurnEnded { .. }) {}
+    }
+    // Codex went back to the model's default: the window chosen is applied again, once.
+    for turn in ["u3", "u4"] {
+        commands.send(Command::Prompt { text: "go".into(), attachments: Vec::new() }).expect("sent");
+        if turn == "u3" {
+            applied(&mut codex).await;
+        }
+        codex.answer("turn/start", json!({"turn": {"id": turn}})).await;
+        assert!(matches!(next(&mut events).await, Event::Working));
+        codex.say(usage(turn, 258_400));
+        codex.say(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": turn, "status": "completed"}}}));
+        while !matches!(next(&mut events).await, Event::TurnEnded { .. }) {}
+    }
+    // Choosing it again applies it again.
+    commands.send(Command::SetSetting { id: "context_window".into(), value: "872000".into() }).expect("sent");
+    assert!(matches!(next(&mut events).await, Event::Settings(_)));
+    commands.send(Command::Prompt { text: "go".into(), attachments: Vec::new() }).expect("sent");
+    applied(&mut codex).await;
     codex.asked("turn/start").await;
 }
