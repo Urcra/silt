@@ -1173,6 +1173,34 @@ test('a command the agent left running in the background is stopped from above t
   await expect(page.getByText('The kept command ended.')).toHaveCount(0)
 })
 
+test('a subagent and a command Silt shows running are ignored from their menus, stopping neither', async ({ page }) => {
+  await startInNewThread(page, 'Fake v2 agent')
+  await page.getByLabel('draft').fill('add acp Aside Unheard')
+  await page.getByLabel('draft').press('Enter')
+  await expect(page.getByText('Done: add acp Aside Unheard')).toBeVisible()
+  const running = page.getByTestId('running-tasks')
+  const command = running.getByTestId('running-task').filter({ hasText: 'sleep 1 && echo UNHEARD' })
+  await command.click({ button: 'right' })
+  const menu = page.getByRole('menu', { name: /^actions for / })
+  await expect(menu.getByRole('menuitem')).toHaveText(['Show its card', 'Stop', /^Ignore/])
+  await menu.getByRole('menuitem', { name: /^Ignore/ }).click()
+  await expect(command).toBeHidden()
+  // A subagent has no Stop; its ⋯ offers the same menu.
+  const subagent = running.getByTestId('running-task').filter({ hasText: 'Subagent' })
+  await subagent.hover()
+  await subagent.getByRole('button', { name: /^actions for / }).click()
+  await expect(menu.getByRole('menuitem')).toHaveText(['Show its card', /^Ignore/])
+  await menu.getByRole('menuitem', { name: /^Ignore/ }).click()
+  await expect(running).toBeHidden()
+  // No longer running, its card folds with the turn's work.
+  await page.getByTestId('worked').first().locator(':scope > summary').click()
+  const card = page.getByTestId('task').filter({ hasText: 'sleep 1 && echo UNHEARD' })
+  await expect(card).toContainText('ignored')
+  await card.getByRole('button', { expanded: false }).first().click()
+  await expect(card).toContainText('Silt no longer counts it as running. Nothing was stopped.')
+  await expect(page.getByTestId('agent-state')).toHaveText('Fake v2 agent is ready')
+})
+
 test('prompts queue while the agent works, and a steer interrupts its turn', async ({ page }) => {
   await startInNewThread(page, 'Fake agent')
   await pick(page, 'permissions', 'ask_for_everything')

@@ -267,6 +267,9 @@ pub enum TaskStatus {
     Failed,
     /// Stopped before it finished, by the agent or the person.
     Stopped,
+    /// The person told Silt to stop counting it as running, which stopped
+    /// nothing: for when Silt had its state wrong.
+    Ignored,
 }
 
 impl TaskStatus {
@@ -276,6 +279,7 @@ impl TaskStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Ignored => "ignored",
         }
     }
 
@@ -285,6 +289,7 @@ impl TaskStatus {
             "completed" | "complete" | "done" | "success" | "succeeded" | "finished" => Self::Completed,
             "failed" | "error" | "errored" | "failure" => Self::Failed,
             "killed" | "stopped" | "cancelled" | "canceled" | "aborted" | "interrupted" | "terminated" => Self::Stopped,
+            "ignored" => Self::Ignored,
             _ => Self::Running,
         }
     }

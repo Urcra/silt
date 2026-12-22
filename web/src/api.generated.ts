@@ -2429,7 +2429,9 @@ call: string | null,
  */
 kind: string | null, 
 /**
- * `running`, `completed`, `failed` or `stopped`.
+ * `running`, `completed`, `failed`, `stopped`, or `ignored` when the
+ * person had Silt stop counting it as running, which stopped nothing.
+ * A reader takes a status it doesn't know as `running`.
  */
 status: string, 
 /**

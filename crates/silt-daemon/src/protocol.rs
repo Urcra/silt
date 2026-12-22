@@ -1979,6 +1979,13 @@ pub enum Request {
         thread: String,
         call: String,
     },
+    /// Stops counting a subagent or a command left in the background as
+    /// running, by the call that started it, while nothing is stopped: for
+    /// when Silt has its state wrong.
+    AcpIgnoreTask {
+        thread: String,
+        call: String,
+    },
     /// Answers a permission request with an option, or refuses it.
     AcpAnswer {
         thread: String,

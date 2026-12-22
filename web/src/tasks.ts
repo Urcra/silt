@@ -3,6 +3,7 @@
 
 import { createContext } from 'react'
 import type { HistoryEntry, TaskView } from './api'
+import type { MenuItem } from './ui'
 
 export interface TaskState {
   /** The tool call that started it, when the history says. */
@@ -10,7 +11,7 @@ export interface TaskState {
   /** The agent's ids for it. */
   ids: string[]
   kind: 'subagent' | 'background' | null
-  /** `running`, `completed`, `failed` or `stopped`. */
+  /** `running`, `completed`, `failed`, `stopped`, or `ignored` when the person had Silt stop counting it as running. */
   status: string
   /** A subagent's transcript, by the name its entries' `side` gives. */
   side: string | null
@@ -73,8 +74,9 @@ export function tasksOf(entries: HistoryEntry[]): Tasks {
     state.kind ??= news.kind === 'subagent' || news.kind === 'background' ? news.kind : null
     state.side ??= news.side
     state.summary = news.summary ?? state.summary
-    // News that it runs, such as the tie to its transcript, comes in any order and never undoes its end.
-    if (news.status !== 'running' || state.ended_ms === null) {
+    // News that it runs, such as the tie to its transcript, comes in any order and never undoes its end. Once ignored,
+    // nothing the agent says of it counts.
+    if (state.status !== 'ignored' && (news.status !== 'running' || state.ended_ms === null)) {
       state.status = news.status
       state.ended_ms = news.status === 'running' ? null : (state.ended_ms ?? entry.time_ms)
     }
@@ -138,10 +140,43 @@ export const TasksContext = createContext<Tasks>(NO_TASKS)
 /** Whether the thread's session may still be running its tasks: it did something lately, or its agent runs here. */
 export const SessionLive = createContext<boolean>(false)
 
-/** The background commands the thread's agent runs here, by their calls, and how to end one. */
+/**
+ * The background commands the thread's agent runs here, by their calls, and how to end one; and, where the daemon that
+ * has the thread serves it, how to have Silt stop counting a task as running, which stops nothing.
+ */
 export interface Stoppable {
   calls: ReadonlySet<string>
   stop: (call: string) => void
+  /** None where ignoring isn't offered, as in the hosted app. */
+  ignore: ((call: string) => void) | null
+  /** The calls whose ignoring was asked for and isn't in the history yet. */
+  ignoring: ReadonlySet<string>
 }
 
-export const StoppableTasks = createContext<Stoppable>({ calls: new Set(), stop: () => undefined })
+export const StoppableTasks = createContext<Stoppable>({
+  calls: new Set(),
+  stop: () => undefined,
+  ignore: null,
+  ignoring: new Set(),
+})
+
+/**
+ * What a running task's menus offer: its card, from the strip; Stop, where it works; and Ignore, where the daemon that
+ * has the thread serves it, unless it's being ignored already.
+ */
+export function taskItems(call: string, stoppable: Stoppable, show?: () => void): MenuItem[] {
+  const items: MenuItem[] = []
+  if (show) items.push({ label: 'Show its card', icon: 'list', onSelect: show })
+  if (stoppable.calls.has(call)) items.push({ label: 'Stop', icon: 'stop', onSelect: () => stoppable.stop(call) })
+  const ignore = stoppable.ignore
+  if (ignore && !stoppable.ignoring.has(call))
+    items.push({
+      label: 'Ignore',
+      icon: 'eyeOff',
+      hint: 'stops nothing',
+      title: 'Stop counting it as running, for when Silt has it wrong',
+      divided: items.length > 0,
+      onSelect: () => ignore(call),
+    })
+  return items
+}

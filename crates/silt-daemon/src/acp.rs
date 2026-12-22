@@ -206,6 +206,10 @@ pub(crate) struct AcpRun {
     /// Background commands the person stopped, by the call that started
     /// each: the agent's later news of their end is no news.
     stopped_tasks: HashSet<String>,
+    /// Subagents and background commands the person had Silt stop counting
+    /// as running, by the call that started each: the agent's later news of
+    /// them is no news.
+    ignored_tasks: HashSet<String>,
     /// The agent's own log of the session, where Silt reads that agent's:
     /// for compactions, and the ends of background commands Claude's
     /// adapter doesn't report.
@@ -1207,6 +1211,7 @@ impl Core {
                 background_checked: Instant::now(),
                 transcript_read: Instant::now(),
                 stopped_tasks: HashSet::new(),
+                ignored_tasks: HashSet::new(),
                 transcript: None,
                 read_ended: HashSet::new(),
                 hush: None,
@@ -2188,6 +2193,56 @@ impl Core {
         Ok("stopped")
     }
 
+    /// Stops counting the subagent or command left in the background that
+    /// the call `call` started as running, and stops nothing: for when Silt
+    /// has its state wrong, as when its end never came. Recorded in the
+    /// session its news is in, whether its agent still runs or not, so every
+    /// device and a restart read it so.
+    pub(crate) async fn ignore_task(&mut self, selector: &str, call: &str) -> Result<&'static str, CoreError> {
+        if !silt_agents::is_safe_id(call) {
+            return Err(CoreError::Invalid(format!("{call:?} isn't a call's id")));
+        }
+        let thread = self.find_thread(selector)?;
+        let family = self.threads[&thread].family;
+        let live = self.acp.get(&thread).and_then(|run| run.session.clone());
+        let mut sessions: Vec<(String, Vec<&str>)> = Vec::new();
+        for delta in self.local_log(family).iter().filter(|delta| delta.thread == thread) {
+            let Op::Conv(ConvOp::Native { session, file: SessionFile::Main, line }) = &delta.op else {
+                continue;
+            };
+            if session.agent != acp::AGENT {
+                continue;
+            }
+            match sessions.iter_mut().find(|(id, _)| *id == session.id) {
+                Some((_, lines)) => lines.push(line),
+                None => sessions.push((session.id.clone(), vec![line.as_str()])),
+            }
+        }
+        // Only Silt's own records of an agent it ran take a line of Silt's:
+        // another agent's session is its own log, restored as it was.
+        if sessions.is_empty() {
+            return Err(CoreError::Invalid("Silt can ignore only what an agent it ran in the app started".into()));
+        }
+        // The agent running now's session first, where its news goes.
+        sessions.sort_by_key(|(id, _)| live.as_deref() != Some(id.as_str()));
+        let found = sessions.into_iter().find_map(|(id, lines)| Some((id, acp::ignored(lines, call)?)));
+        let Some((session, record)) = found else {
+            return Err(CoreError::Invalid("that subagent or command isn't running".into()));
+        };
+        if self.session_mut(&session).is_none() {
+            return Err(CoreError::Invalid("ignore it from the machine that ran its agent".into()));
+        }
+        if let Some(run) = self.acp.get_mut(&thread) {
+            run.background.retain(|_, kept| kept.call != call);
+            remove_subagent(&mut run.subagents, call);
+            run.ignored_tasks.insert(call.to_owned());
+            self.flush_acp(thread).await?;
+        }
+        self.record_line(&session, "main", record, None).await?;
+        self.agent_changed(thread).await;
+        Ok("ignored")
+    }
+
     pub(crate) fn agent_status(&self, thread: ThreadId) -> Option<AgentStatus> {
         let run = self.acp.get(&thread)?;
         Some(AgentStatus {
@@ -2853,6 +2908,9 @@ impl Core {
                 }
                 if let Some(news) = task {
                     let run = self.acp.get_mut(&thread).expect("caller checked");
+                    if run.ignored_tasks.contains(&id) {
+                        return Ok(());
+                    }
                     if run.stopped_tasks.contains(&id) {
                         if news.status != "running" {
                             run.hush = Some(run.labels.get(&id).cloned().unwrap_or_default());
@@ -3177,7 +3235,7 @@ impl Core {
                 if let Some(news) = task {
                     let run = self.acp.get_mut(&thread).expect("caller checked");
                     let told = run.stopped_tasks.contains(&id) || run.read_ended.contains(&id);
-                    if news.status != "running" && told {
+                    if (news.status != "running" && told) || run.ignored_tasks.contains(&id) {
                         return Ok(());
                     }
                     track_background(run, &id, &news, Some(&parent));
@@ -4568,6 +4626,7 @@ mod tests {
                 background_checked: Instant::now(),
                 transcript_read: Instant::now(),
                 stopped_tasks: HashSet::new(),
+                ignored_tasks: HashSet::new(),
                 transcript: None,
                 read_ended: HashSet::new(),
                 hush: None,
