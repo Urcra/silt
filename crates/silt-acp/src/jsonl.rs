@@ -7,7 +7,6 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 use crate::host::HostError;
 
-
 /// What the agent writes, a JSON value a line.
 #[expect(dead_code, reason = "the direct drivers read with it once built")]
 pub(crate) struct Reader(Lines<BufReader<ChildStdout>>);
