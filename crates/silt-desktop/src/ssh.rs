@@ -18,6 +18,7 @@ use tauri::Url;
 use crate::daemon::{self, Answer};
 use crate::logging::took;
 use crate::machines::{self, Failure, Machine, Plan, Platform, Step, StepState, TestReport};
+use crate::tailscale;
 
 /// The file in the app's data dir that keeps the machines.
 pub const MACHINES: &str = "machines.json";
@@ -53,6 +54,9 @@ struct Live {
     since: u64,
     version: Option<String>,
     url: Option<Url>,
+    /// Which destination (`machine.destination` or `machine.fallback`) the
+    /// active tunnel connected over.
+    active_destination: Option<String>,
     tunnel: Option<Child>,
     /// `silt` is being installed or updated there.
     installing: bool,
@@ -69,6 +73,7 @@ impl Live {
             since: now(),
             version: None,
             url: None,
+            active_destination: None,
             tunnel: None,
             installing: false,
             no_silt: false,
@@ -83,6 +88,7 @@ impl Live {
             let _ = tunnel.wait();
         });
         self.url = None;
+        self.active_destination = None;
         // The restart it waited for happens with no tunnel to see it.
         self.pending = None;
         had.is_some()
@@ -123,14 +129,17 @@ pub struct Machines {
     tell: OnceLock<Box<dyn Fn(Event) + Send + Sync>>,
 }
 
-/// What reaching a machine left: its UI, and the tunnel to it unless the
-/// one it had still forwards it.
+/// What reaching a machine left: its UI, the destination that answered, and
+/// the tunnel to it unless the one it had still forwards it.
 struct Reached {
     url: Url,
+    destination: String,
     version: Option<String>,
     tunnel: Option<Child>,
     pending: Option<usize>,
 }
+
+type ReachError = Box<(Machine, Failure)>;
 
 impl Machines {
     /// The machines kept in `dir`, if the app has one.
@@ -204,11 +213,18 @@ impl Machines {
                     Some(State::Connected) => ("connected", None, None),
                     Some(State::Failed(reason)) => ("failed", Some(reason), None),
                 };
+                let active_destination = live.and_then(|live| live.active_destination.as_ref());
+                let via_tailscale = active_destination
+                    .map(|dest| tailscale::is_tailscale_destination(dest))
+                    .unwrap_or_else(|| machine.fallback.is_none() && tailscale::is_tailscale_destination(&machine.destination));
                 serde_json::json!({
                     "id": format!("ssh:{}", machine.name),
                     "label": machine.name,
                     "kind": "ssh",
                     "destination": machine.destination,
+                    "fallback": machine.fallback,
+                    "activeDestination": active_destination,
+                    "viaTailscale": via_tailscale,
                     "port": machine.port,
                     "state": state,
                     "reason": reason,
@@ -348,16 +364,50 @@ impl Machines {
         {
             return Ok(url);
         }
-        let reached = self.reach(&machine, true, &mut |step, state| {
+        let reached = self.reach(&machine, true, None, &mut |step, state| {
             if let StepState::Running = state {
                 self.set_state(name, State::Connecting(format!("{}…", step.doing(&machine))));
+            } else if let StepState::Doing(text) = state {
+                self.set_state(name, State::Connecting(text));
+            }
+        });
+        self.settle(&machine, reached)
+    }
+
+    /// Reconnects `name` strictly over its primary (`use_fallback == false`) or
+    /// fallback (`use_fallback == true`) destination.
+    pub fn switch_route(&self, name: &str, use_fallback: bool) -> Result<Url, String> {
+        let busy = self.busy(name);
+        let _one = busy.lock().expect("lock");
+        let Some(machine) = self.get(name) else {
+            return Err(format!("`{name}` isn't among the machines any more"));
+        };
+        let target_dest = if use_fallback {
+            let Some(alt) = machine.fallback.clone() else {
+                return Err(format!("`{name}` has no fallback destination"));
+            };
+            alt
+        } else {
+            machine.destination.clone()
+        };
+        if let Some(live) = self.inner.lock().expect("lock").live.get_mut(name)
+            && live.close()
+        {
+            tunnel_closed(name, "switching between primary and fallback destination");
+        }
+        let target_machine = machine.via(&target_dest);
+        let reached = self.reach(&machine, true, Some(target_dest), &mut |step, state| {
+            if let StepState::Running = state {
+                self.set_state(name, State::Connecting(format!("{}…", step.doing(&target_machine))));
+            } else if let StepState::Doing(text) = state {
+                self.set_state(name, State::Connecting(text));
             }
         });
         self.settle(&machine, reached)
     }
 
     /// Keeps what reaching the machine left as its connection.
-    fn settle(&self, machine: &Machine, reached: Result<Reached, Failure>) -> Result<Url, String> {
+    fn settle(&self, machine: &Machine, reached: Result<Reached, ReachError>) -> Result<Url, String> {
         let mut inner = self.inner.lock().expect("lock");
         let live = inner.live.entry(machine.name.clone()).or_insert_with(Live::idle);
         live.installing = false;
@@ -370,19 +420,21 @@ impl Machines {
                     live.tunnel = Some(tunnel);
                 }
                 live.url = Some(reached.url.clone());
+                live.active_destination = Some(reached.destination);
                 live.version = reached.version;
                 live.pending = reached.pending;
                 live.no_silt = false;
                 live.state = State::Connected;
                 Ok(reached.url)
             }
-            Err(failure) => {
+            Err(failed) => {
+                let (failed_target, failure) = *failed;
                 if live.close() {
                     tunnel_closed(&machine.name, "reaching the machine failed");
                 }
                 live.pending = None;
                 live.no_silt = failure == Failure::NoSilt;
-                let reason = failure.explain(machine);
+                let reason = failure.explain(&failed_target);
                 live.state = State::Failed(reason.clone());
                 Err(reason)
             }
@@ -406,15 +458,19 @@ impl Machines {
         }
         let busy = self.busy(&machine.name);
         let _one = busy.lock().expect("lock");
-        let reached = self.reach(machine, listed, &mut |step, state| {
-            if listed && let StepState::Running = state {
-                self.set_state(&machine.name, State::Connecting(format!("{}…", step.doing(machine))));
+        let reached = self.reach(machine, listed, None, &mut |step, state| {
+            if listed {
+                if let StepState::Running = &state {
+                    self.set_state(&machine.name, State::Connecting(format!("{}…", step.doing(machine))));
+                } else if let StepState::Doing(text) = &state {
+                    self.set_state(&machine.name, State::Connecting(text.clone()));
+                }
             }
             report.update(step, state);
             self.tell(Event::Tested(report.json()));
         });
         let ok = reached.is_ok();
-        if matches!(reached, Err(Failure::NoSilt)) {
+        if matches!(&reached, Err(failed) if failed.1 == Failure::NoSilt) {
             report.offer_install();
         }
         if listed {
@@ -436,7 +492,7 @@ impl Machines {
 
     /// Adds a machine that isn't listed once it's reached, if asked to, and
     /// else lets its connection go.
-    fn keep_if_added(&self, machine: &Machine, add: bool, reached: Result<Reached, Failure>) {
+    fn keep_if_added(&self, machine: &Machine, add: bool, reached: Result<Reached, ReachError>) {
         if let Ok(mut reached) = reached {
             if add && self.add(machine.clone()) {
                 let _ = self.settle(machine, Ok(reached));
@@ -473,7 +529,8 @@ impl Machines {
                 let version = reached.version.as_deref();
                 took!(started.elapsed(), machine = %machine.name, version, "installed silt on a machine over ssh");
             }
-            Err(failure) => {
+            Err(failed) => {
+                let failure = &failed.1;
                 let ms = started.elapsed().as_millis();
                 tracing::warn!(machine = %machine.name, ms, ?failure, "could not install silt on a machine over ssh");
             }
@@ -515,26 +572,65 @@ impl Machines {
         url.is_some_and(|url| daemon::check(&url, Duration::from_secs(3)) == Answer::Up)
     }
 
-    /// The steps of [`Self::install`].
-    fn put(&self, machine: &Machine, listed: bool, report: &mut TestReport) -> Result<Reached, Failure> {
+    /// Probes `machine`, trying `machine.fallback` automatically if the primary
+    /// destination is unreachable (unless `only_destination` pins one route).
+    fn probe_route(
+        &self,
+        machine: &Machine,
+        only_destination: Option<&str>,
+        on_fallback: &mut dyn FnMut(&Machine),
+    ) -> Result<(Machine, String), ReachError> {
         let control = self.control.as_deref();
-        let host = machine.host();
-        let fail = |report: &mut TestReport, at: Step, failure: Failure| {
-            self.told(report, at, StepState::Failed(failure.explain(machine)));
-            Err(failure)
+        if let Some(pinned) = only_destination {
+            let target = machine.via(pinned);
+            return run(machines::run_on(&target, control, &machines::probe_line()))
+                .map(|stdout| (target.clone(), stdout))
+                .map_err(|failure| Box::new((target, failure)));
+        }
+        match run(machines::run_on(machine, control, &machines::probe_line())) {
+            Ok(stdout) => Ok((machine.clone(), stdout)),
+            Err(Failure::Unreachable(_)) if machine.fallback.is_some() => {
+                let alt = machine.via(machine.fallback.as_deref().expect("fallback"));
+                on_fallback(&alt);
+                run(machines::run_on(&alt, control, &machines::probe_line()))
+                    .map(|stdout| (alt.clone(), stdout))
+                    .map_err(|failure| Box::new((alt, failure)))
+            }
+            Err(failure) => Err(Box::new((machine.clone(), failure))),
+        }
+    }
+
+    /// The steps of [`Self::install`].
+    fn put(&self, machine: &Machine, listed: bool, report: &mut TestReport) -> Result<Reached, ReachError> {
+        let control = self.control.as_deref();
+        let fail = |report: &mut TestReport, target: &Machine, at: Step, failure: Failure| {
+            self.told(report, at, StepState::Failed(failure.explain(target)));
+            Err(Box::new((target.clone(), failure)))
         };
         let Some(local) = self.local.get() else {
             return fail(
                 report,
+                machine,
                 Step::SignIn,
                 Failure::Other("Couldn't run this computer's `silt`, to install it there.".to_owned()),
             );
         };
         self.told(report, Step::SignIn, StepState::Running);
-        let found = match run(machines::run_on(machine, control, &machines::probe_line())) {
-            Ok(probe) => machines::probed(&probe),
-            Err(failure) => return fail(report, Step::SignIn, failure),
+        let (active, probe) = match self.probe_route(machine, None, &mut |alt| {
+            self.told(
+                report,
+                Step::SignIn,
+                StepState::Doing(format!("Couldn't reach `{}`; trying `{}`…", machine.host(), alt.host())),
+            );
+        }) {
+            Ok(ok) => ok,
+            Err(failed) => {
+                let (target, failure) = *failed;
+                return fail(report, &target, Step::SignIn, failure);
+            }
         };
+        let host = active.host();
+        let found = machines::probed(&probe);
         let user = found.user.as_deref().map_or(String::new(), |user| format!(" as `{user}`"));
         self.told(report, Step::SignIn, StepState::Done(format!("Signed in to `{host}`{user}")));
         let home = found.home.as_deref();
@@ -548,16 +644,21 @@ impl Machines {
             report.lay_out(&machines::INSTALL_STEPS);
             self.told(report, Step::Platform, StepState::Running);
             let Some(home) = home else {
-                return fail(report, Step::Platform, Failure::Other(format!("Couldn't tell where home is on `{host}`.")));
+                return fail(
+                    report,
+                    &active,
+                    Step::Platform,
+                    Failure::Other(format!("Couldn't tell where home is on `{host}`.")),
+                );
             };
             (format!("{home}/.local/bin/silt"), Step::Platform)
         };
         let Some(there) = &found.platform else {
-            return fail(report, planned_at, Failure::Other(format!("Couldn't tell what `{host}` runs.")));
+            return fail(report, &active, planned_at, Failure::Other(format!("Couldn't tell what `{host}` runs.")));
         };
         let plan = machines::plan(&Platform::here(), there, host);
         match &plan {
-            Plan::Cannot(why) => return fail(report, planned_at, Failure::Other(why.clone())),
+            Plan::Cannot(why) => return fail(report, &active, planned_at, Failure::Other(why.clone())),
             Plan::Copy if !updating => {
                 self.told(report, Step::Platform, StepState::Done(format!("`{host}` runs {there}, as this computer does")));
             }
@@ -590,7 +691,7 @@ impl Machines {
                 let mut sent_before = 0;
                 for (file, to) in &files {
                     let mut last = Instant::now();
-                    let sent = self.copy(machine, file, to, found.user.clone(), &mut |sent| {
+                    let sent = self.copy(&active, file, to, found.user.clone(), &mut |sent| {
                         if last.elapsed() >= PROGRESS_EVERY {
                             last = Instant::now();
                             self.told(report, Step::Copy, StepState::Doing(copying(sent_before + sent)));
@@ -600,8 +701,8 @@ impl Machines {
                         Ok(sent) => sent_before += sent,
                         Err(failure) => {
                             let targets: Vec<&str> = files.iter().map(|(_, to)| &**to).collect();
-                            let _ = run(machines::run_on(machine, control, &machines::discard_line(&targets)));
-                            return fail(report, Step::Copy, failure);
+                            let _ = run(machines::run_on(&active, control, &machines::discard_line(&targets)));
+                            return fail(report, &active, Step::Copy, failure);
                         }
                     }
                 }
@@ -613,7 +714,7 @@ impl Machines {
                 self.told(report, Step::Copy, StepState::Done(copied));
                 self.told(report, Step::Check, StepState::Running);
                 let targets: Vec<&str> = files.iter().map(|(_, to)| &**to).collect();
-                let checked = exchange(machines::run_on(machine, control, &machines::check_line(&target)), None, &mut |_| {});
+                let checked = exchange(machines::run_on(&active, control, &machines::check_line(&target)), None, &mut |_| {});
                 let ran = match checked {
                     Ok(output) if output.status.success() => {
                         let said = machines::version_of(&String::from_utf8_lossy(&output.stdout));
@@ -630,10 +731,10 @@ impl Machines {
                     Err(failure) => Err(failure),
                 };
                 let placed =
-                    ran.and_then(|()| run(machines::run_on(machine, control, &machines::place_line(&targets))).map(drop));
+                    ran.and_then(|()| run(machines::run_on(&active, control, &machines::place_line(&targets))).map(drop));
                 if let Err(failure) = placed {
-                    let _ = run(machines::run_on(machine, control, &machines::discard_line(&targets)));
-                    return fail(report, Step::Check, failure);
+                    let _ = run(machines::run_on(&active, control, &machines::discard_line(&targets)));
+                    return fail(report, &active, Step::Check, failure);
                 }
                 self.told(report, Step::Check, StepState::Done(format!("It runs there: silt {version}")));
             }
@@ -642,32 +743,32 @@ impl Machines {
         let (url, pending, start) = if updating {
             self.told(report, Step::Restart, StepState::Running);
             let line = machines::in_their_shell(&target, &["daemon", "restart", "--if-replaced"]);
-            let restarted = match run(machines::run_on(machine, control, &line)) {
+            let restarted = match run(machines::run_on(&active, control, &line)) {
                 Ok(said) => machines::restarted(&said),
-                Err(failure) => return fail(report, Step::Restart, failure),
+                Err(failure) => return fail(report, &active, Step::Restart, failure),
             };
             let pending = match restarted {
                 machines::Restarted::Waiting(agents) => Some(agents),
                 _ => None,
             };
-            (self.open_there(machine, &target), pending, (Step::Restart, restarted.said()))
+            (self.open_there(&active, &target), pending, (Step::Restart, restarted.said()))
         } else {
             self.told(report, Step::Start, StepState::Running);
-            (self.open_there(machine, &target), None, (Step::Start, "Started its daemon".to_owned()))
+            (self.open_there(&active, &target), None, (Step::Start, "Started its daemon".to_owned()))
         };
         let url = match url {
             Ok(url) => url,
-            Err(failure) => return fail(report, start.0, failure),
+            Err(failure) => return fail(report, &active, start.0, failure),
         };
         self.told(report, start.0, StepState::Done(start.1));
         self.told(report, Step::Forward, StepState::Running);
-        let tunnel = match self.forwarded(machine, listed, &url) {
+        let tunnel = match self.forwarded(&active, listed, &url) {
             Ok(tunnel) => tunnel,
-            Err(failure) => return fail(report, Step::Forward, failure),
+            Err(failure) => return fail(report, &active, Step::Forward, failure),
         };
         let port = url.port().expect("the UI's address has a port");
         self.told(report, Step::Forward, StepState::Done(format!("Forwarded port `{port}` to this computer")));
-        Ok(Reached { url, version: Some(version.clone()), tunnel, pending })
+        Ok(Reached { url, destination: active.destination, version: Some(version.clone()), tunnel, pending })
     }
 
     /// Sends `file` to beside `to` there, saying how much went as it goes,
@@ -696,41 +797,51 @@ impl Machines {
     /// Signs in, finds `silt`, starts its daemon and forwards its port.
     /// `listed` is whether the machine's connection is the one it has, which
     /// is kept when it forwards the port the daemon runs on still.
-    fn reach(&self, machine: &Machine, listed: bool, step: &mut dyn FnMut(Step, StepState)) -> Result<Reached, Failure> {
-        let control = self.control.as_deref();
-        let failed = |step: &mut dyn FnMut(Step, StepState), at: Step, failure: Failure| {
-            step(at, StepState::Failed(failure.explain(machine)));
-            Err(failure)
+    fn reach(
+        &self,
+        machine: &Machine,
+        listed: bool,
+        only_destination: Option<String>,
+        step: &mut dyn FnMut(Step, StepState),
+    ) -> Result<Reached, ReachError> {
+        let failed = |step: &mut dyn FnMut(Step, StepState), target: &Machine, at: Step, failure: Failure| {
+            step(at, StepState::Failed(failure.explain(target)));
+            Err(Box::new((target.clone(), failure)))
         };
         step(Step::SignIn, StepState::Running);
-        let probe = match run(machines::run_on(machine, control, &machines::probe_line())) {
-            Ok(output) => output,
-            Err(failure) => return failed(step, Step::SignIn, failure),
+        let (active, probe) = match self.probe_route(machine, only_destination.as_deref(), &mut |alt| {
+            step(Step::SignIn, StepState::Doing(format!("Couldn't reach `{}`; trying `{}`…", machine.host(), alt.host())));
+        }) {
+            Ok(ok) => ok,
+            Err(err) => {
+                let (target, failure) = *err;
+                return failed(step, &target, Step::SignIn, failure);
+            }
         };
         let found = machines::probed(&probe);
         let user = found.user.as_deref().map_or(String::new(), |user| format!(" as `{user}`"));
-        step(Step::SignIn, StepState::Done(format!("Signed in to `{}`{user}", machine.host())));
+        step(Step::SignIn, StepState::Done(format!("Signed in to `{}`{user}", active.host())));
         step(Step::Find, StepState::Running);
         let Some(silt) = found.silt else {
-            return failed(step, Step::Find, Failure::NoSilt);
+            return failed(step, &active, Step::Find, Failure::NoSilt);
         };
         let version = found.version;
         let with_version = version.as_deref().map_or(String::new(), |version| format!(", {version}"));
         step(Step::Find, StepState::Done(format!("Found `{silt}`{with_version}")));
         step(Step::Start, StepState::Running);
-        let url = match self.open_there(machine, &silt) {
+        let url = match self.open_there(&active, &silt) {
             Ok(url) => url,
-            Err(failure) => return failed(step, Step::Start, failure),
+            Err(failure) => return failed(step, &active, Step::Start, failure),
         };
         step(Step::Start, StepState::Done("Started its daemon".to_owned()));
         step(Step::Forward, StepState::Running);
-        let tunnel = match self.forwarded(machine, listed, &url) {
+        let tunnel = match self.forwarded(&active, listed, &url) {
             Ok(tunnel) => tunnel,
-            Err(failure) => return failed(step, Step::Forward, failure),
+            Err(failure) => return failed(step, &active, Step::Forward, failure),
         };
         let port = url.port().expect("the UI's address has a port");
         step(Step::Forward, StepState::Done(format!("Forwarded port `{port}` to this computer")));
-        Ok(Reached { url, version, tunnel, pending: None })
+        Ok(Reached { url, destination: active.destination, version, tunnel, pending: None })
     }
 
     /// Has `silt` there start its daemon unless one runs, and says where
@@ -975,7 +1086,7 @@ mod tests {
                 told.lock().expect("lock").push(report);
             }
         });
-        let vps = Machine { name: "vps".into(), destination, port: None, last_shown: None };
+        let vps = Machine { name: "vps".into(), destination, fallback: None, port: None, last_shown: None };
 
         machines.test(&vps, true);
         let last = reports.lock().expect("lock").last().cloned().expect("a report");
@@ -1001,7 +1112,13 @@ mod tests {
         assert!(machines.names().is_empty());
         assert!(machines.connect("vps").is_err());
 
-        let nowhere = Machine { name: "nowhere".into(), destination: "nobody@127.0.0.1".into(), port: Some(1), last_shown: None };
+        let nowhere = Machine {
+            name: "nowhere".into(),
+            destination: "nobody@127.0.0.1".into(),
+            fallback: None,
+            port: Some(1),
+            last_shown: None,
+        };
         reports.lock().expect("lock").clear();
         machines.test(&nowhere, true);
         let last = reports.lock().expect("lock").last().cloned().expect("a report");
@@ -1031,7 +1148,7 @@ mod tests {
                 told.lock().expect("lock").push(report);
             }
         });
-        let vps = Machine { name: "bare".into(), destination, port: None, last_shown: None };
+        let vps = Machine { name: "bare".into(), destination, fallback: None, port: None, last_shown: None };
         let said = |report: &serde_json::Value, starts: &[&str]| {
             let steps = report["steps"].as_array().expect("steps");
             assert_eq!(steps.len(), starts.len(), "{report:#}");

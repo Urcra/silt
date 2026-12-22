@@ -4,11 +4,13 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import {
   type Backend,
   type MachineTest,
+  discoverTailscalePeers,
   installSilt,
   setMachineColour,
   setMachinesList,
   setMark,
   switchBackend,
+  switchMachineRoute,
   testMachine,
 } from '../desktop'
 import { machineProblem } from '../machines'
@@ -17,6 +19,8 @@ import { MachinesSettings } from './Machines'
 vi.mock('../desktop', async (original) => ({
   ...(await original<typeof import('../desktop')>()),
   switchBackend: vi.fn(),
+  switchMachineRoute: vi.fn(),
+  discoverTailscalePeers: vi.fn(),
   testMachine: vi.fn(),
   installSilt: vi.fn(),
   setMachinesList: vi.fn(),
@@ -41,6 +45,7 @@ afterEach(() => {
   delete window.__siltBackends
   delete window.__siltBackend
   delete window.__siltDesktop
+  delete window.__siltTailscalePeers
 })
 
 function show(backends: Backend[], current: string) {
@@ -313,4 +318,57 @@ test('the list, how each thread’s machine is marked and each machine’s colou
 test('with one machine there’s nothing to list from others', () => {
   show([THIS], 'native')
   expect(screen.queryByRole('region', { name: 'Threads from other machines' })).toBeNull()
+})
+
+test('discovered Tailscale peers fill destination or fallback, and fallback routes can be switched', () => {
+  window.__siltTailscalePeers = [
+    {
+      name: 'gpu-box',
+      dnsName: 'gpu-box.tail1234.ts.net',
+      ip: '100.64.0.12',
+      destination: 'gpu-box.tail1234.ts.net',
+      os: 'linux',
+      online: true,
+      tailscaleSsh: true,
+    },
+  ]
+  show([THIS], 'native')
+  fireEvent.click(screen.getByRole('button', { name: 'Add a machine' }))
+  expect(discoverTailscalePeers).toHaveBeenCalled()
+  const peers = screen.getByRole('list', { name: 'Tailscale peers' })
+  expect(peers).toHaveTextContent('gpu-box')
+  expect(peers).toHaveTextContent('Tailscale SSH')
+
+  // Fill a local LAN destination first, then click "Use as fallback" on the Tailscale peer.
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'gpu' } })
+  fireEvent.change(screen.getByLabelText('Destination'), { target: { value: 'me@gpu.local' } })
+  fireEvent.click(within(peers).getByRole('button', { name: 'Use as fallback' }))
+  expect(screen.getByLabelText('Fallback')).toHaveValue('gpu-box.tail1234.ts.net')
+
+  expect(machineProblem({ name: 'gpu', destination: 'me@gpu.local', fallback: 'me@gpu.local', port: '' }, [])).toContain('differ')
+  expect(machineProblem({ name: 'gpu', destination: 'me@gpu.local', fallback: '-oBad=1', port: '' }, [])).toContain('fallback')
+
+  cleanup()
+  show(
+    [
+      THIS,
+      {
+        ...VPS,
+        label: 'gpu',
+        id: 'ssh:gpu',
+        destination: 'me@gpu.local',
+        fallback: 'gpu-box.tail1234.ts.net',
+        activeDestination: 'gpu-box.tail1234.ts.net',
+        viaTailscale: true,
+        state: 'connected',
+      },
+    ],
+    'native',
+  )
+  const row = screen.getByRole('region', { name: 'gpu' })
+  expect(row).toHaveTextContent('Tailscale')
+  expect(row).toHaveTextContent('gpu-box.tail1234.ts.net')
+  fireEvent.click(within(row).getByRole('button', { name: 'gpu’s options' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Switch to me@gpu.local' }))
+  expect(switchMachineRoute).toHaveBeenCalledWith('gpu', 'primary')
 })
