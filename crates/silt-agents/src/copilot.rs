@@ -309,6 +309,18 @@ pub fn usage_of(lines: &str) -> Vec<Entry> {
         .collect()
 }
 
+/// The `events.jsonl` of session `session` in whichever of this machine's
+/// Copilot homes holds it.
+pub fn events_anywhere(session: &str) -> Option<PathBuf> {
+    if !crate::is_safe_id(session) {
+        return None;
+    }
+    crate::agent_homes("COPILOT_HOME", ".copilot")
+        .iter()
+        .map(|home| session_dir(home, session).join("events.jsonl"))
+        .find(|path| path.exists())
+}
+
 /// The `events.jsonl` of session `session` in `cwd`, where Copilot keeps it.
 pub fn events_of(cwd: &Path, session: &str) -> Option<PathBuf> {
     if !crate::is_safe_id(session) {

@@ -1,0 +1,1 @@
+- Usage counts what Claude Code, Codex, GitHub Copilot and Antigravity spent in turns run from the app before Silt recorded each turn's cache, model and subagents. When the daemon starts, it reads those turns again from the agent's own log, on the machine that still has it. Usage rows are rebuilt once.

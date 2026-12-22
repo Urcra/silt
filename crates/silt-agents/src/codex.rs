@@ -80,6 +80,12 @@ pub fn rollout_of(cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<Pa
     rollout_in(&home_in(cwd)?, session, since_ms)
 }
 
+/// The rollout of session `session` in whichever of this machine's Codex
+/// homes holds it, among the days from `since_ms` on where it's given.
+pub fn rollout_anywhere(session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    crate::agent_homes("CODEX_HOME", ".codex").iter().find_map(|home| rollout_in(home, session, since_ms))
+}
+
 pub(crate) fn rollout_in(home: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
     if !crate::is_safe_id(session) {
         return None;
@@ -924,6 +930,38 @@ pub fn memory_stores_in(dir: &Path, project: Option<&Path>) -> Vec<crate::memory
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rollout_s_calls_are_read_with_their_times_and_model() {
+        let token_count = |ts: &str, input: u64, cached: u64, output: u64| {
+            json!({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output}}}})
+            .to_string()
+        };
+        let lines = [
+            json!({"timestamp": "2026-12-02T10:00:00.000Z", "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}})
+                .to_string(),
+            token_count("2026-12-02T10:00:05.000Z", 120_000, 100_000, 500),
+            token_count("2026-12-02T10:00:09.000Z", 250_000, 210_000, 900),
+        ]
+        .join("\n");
+        let calls: Vec<(i64, Option<String>, u64, u64)> = crate::calls_in(AGENT, &lines)
+            .into_iter()
+            .map(|call| match call.usage {
+                Entry::Usage { model, input, cache_read, .. } => (call.time_ms, model, input, cache_read),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let at = |ts: &str| crate::time::parse_timestamp(ts).expect("time");
+        let sol = Some("gpt-6.2-sol".to_owned());
+        assert_eq!(
+            calls,
+            [
+                (at("2026-12-02T10:00:05.000Z"), sol.clone(), 20_000, 100_000),
+                (at("2026-12-02T10:00:09.000Z"), sol, 20_000, 110_000)
+            ]
+        );
+    }
 
     #[test]
     fn codex_memory_is_everywhere_and_in_the_folder_it_reads() {

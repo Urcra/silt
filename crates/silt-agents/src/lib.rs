@@ -833,6 +833,44 @@ pub fn reader(agent_id: &str) -> Box<dyn Reader> {
     }
 }
 
+/// One model call an agent's own log records: when it was written, the
+/// subagent it was for where the log says, and what it took
+/// ([`Entry::Usage`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub time_ms: i64,
+    pub side: Option<String>,
+    pub usage: Entry,
+}
+
+/// Each model call that `lines` of agent `agent_id`'s own log record, once,
+/// read as capturing that agent reads them. A call without a time is left
+/// out, as there's no telling which turn it was in.
+pub fn calls_in(agent_id: &str, lines: &str) -> Vec<Call> {
+    let mut reader = reader(agent_id);
+    let mut calls: Vec<Call> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in lines.lines() {
+        let read = reader.push(line);
+        let Some(time_ms) = time::line_time(line) else { continue };
+        for usage in read.entries.into_iter().filter(|entry| matches!(entry, Entry::Usage { .. })) {
+            let Entry::Usage { message, .. } = &usage else { continue };
+            let call = Call { time_ms, side: read.side.clone(), usage: usage.clone() };
+            // A message written over several lines repeats its usage on each.
+            match seen.get(message) {
+                Some(&at) => calls[at] = call,
+                None => {
+                    if !message.is_empty() {
+                        seen.insert(message.clone(), calls.len());
+                    }
+                    calls.push(call);
+                }
+            }
+        }
+    }
+    calls
+}
+
 /// Readers for many sessions' transcripts, for reading a log in order.
 /// Only the most recently read ones are kept: a long-running reader of every
 /// session, like the server's index, would otherwise keep one per session
