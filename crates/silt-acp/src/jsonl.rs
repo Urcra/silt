@@ -8,10 +8,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 use crate::host::HostError;
 
 /// What the agent writes, a JSON value a line.
-#[expect(dead_code, reason = "the direct drivers read with it once built")]
 pub(crate) struct Reader(Lines<BufReader<ChildStdout>>);
 
-#[expect(dead_code, reason = "the direct drivers read with it once built")]
 impl Reader {
     pub(crate) fn new(stdout: ChildStdout) -> Self {
         Self(BufReader::new(stdout).lines())
@@ -41,7 +39,6 @@ impl Reader {
 /// Where Silt writes to the agent, a JSON value a line.
 pub(crate) struct Writer<W = ChildStdin>(W);
 
-#[expect(dead_code, reason = "the direct drivers write with it once built")]
 impl<W: AsyncWrite + Unpin> Writer<W> {
     pub(crate) fn new(stdin: W) -> Self {
         Self(stdin)
