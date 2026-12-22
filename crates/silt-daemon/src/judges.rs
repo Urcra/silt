@@ -268,6 +268,7 @@ impl Core {
             memory: None,
             instructions: None,
             deny_read: Vec::new(),
+            driver: silt_acp::Driver::Acp,
         };
         let token = run.token.clone();
         let sandbox = run.sandbox.as_ref().map(|(reach, token, workspace)| AcpSandbox {

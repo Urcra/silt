@@ -72,6 +72,7 @@ async fn a_session_streams_asks_permission_and_loads_again() {
         memory: None,
         instructions: None,
         deny_read: Vec::new(),
+        driver: silt_acp::Driver::Acp,
     };
     let (sender, mut events) = mpsc::unbounded_channel();
     let agent = start(options.clone(), sender);
@@ -139,6 +140,7 @@ fn options(dir: &std::path::Path, env: Vec<(String, String)>) -> Start {
         memory: None,
         instructions: None,
         deny_read: Vec::new(),
+        driver: silt_acp::Driver::Acp,
     }
 }
 

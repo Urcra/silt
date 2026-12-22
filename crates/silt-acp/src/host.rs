@@ -61,6 +61,22 @@ pub struct Start {
     /// Files Claude Code's tools are denied, such as the sign-in it keeps in
     /// Silt's sandbox (ADR 0215).
     pub deny_read: Vec<PathBuf>,
+    /// How Silt speaks to the agent's process (ADR 0236).
+    pub driver: Driver,
+}
+
+/// How Silt speaks to an agent's process. Every driver comes out as the same
+/// [`Event`]s and takes the same [`Command`]s (ADR 0236).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Driver {
+    /// The Agent Client Protocol, v2 where the agent answers it, else v1.
+    #[default]
+    Acp,
+    /// Codex's own JSON-RPC, `codex app-server`.
+    CodexAppServer,
+    /// Claude Code's stream-json and its control messages, as its Agent
+    /// SDK speaks them.
+    ClaudeStreamJson,
 }
 
 impl Start {
@@ -105,6 +121,20 @@ impl Start {
         self.computer = None;
         self.servers.clear();
         self.args.extend(["--additional-mcp-config".to_owned(), serde_json::json!({"mcpServers": servers}).to_string()]);
+        self
+    }
+}
+
+impl Start {
+    /// Starts the agent as `driver` needs, with the arguments that driver
+    /// gives its CLI (ADR 0236).
+    pub fn for_driver(mut self, driver: Driver) -> Self {
+        self.driver = driver;
+        match driver {
+            Driver::Acp => {}
+            Driver::CodexAppServer => self.args = crate::codex_app::args(&self),
+            Driver::ClaudeStreamJson => self.args = crate::claude_stream::args(&self),
+        }
         self
     }
 }
@@ -418,6 +448,10 @@ pub enum HostError {
     Wait(#[source] std::io::Error),
     #[error("the agent didn't start within {} seconds; check that this machine is online", .0.as_secs())]
     NotStarted(std::time::Duration),
+    /// A driver other than ACP's broke off the session: the agent sent what
+    /// it can't read, or answered a request with an error.
+    #[error("the agent broke off the session: {0}")]
+    Driver(String),
 }
 
 #[derive(Debug, Clone)]
@@ -712,26 +746,17 @@ async fn run(
     let passing = child.stderr.take().map(|stderr| crate::stderr::pass_on(stderr, tail.clone()));
     let stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut transport: Option<ByteStreams<Outgoing, Incoming>> =
-        Some(ByteStreams::new(Box::pin(stdin.compat_write()), Box::pin(stdout.compat())));
+    let driver = start.driver;
     let shared = Shared { start, events, commands: Arc::new(Mutex::new(Some(commands))) };
-    let (v1, v2) = (shared.clone(), shared);
-    let session = Client
-        .protocol_connector()
-        .with_v2(move || crate::v2::V2(v2.clone()))
-        .with_v1(move || crate::v1::V1(v1.clone()))
-        // Silt's v1 `initialize` says what its v2 one does, so an agent that
-        // answers with v1 goes on over the same connection; were it asked
-        // for another, nothing would answer it and the session would end.
-        .connect_to(move || {
-            transport.take().unwrap_or_else(|| {
-                ByteStreams::new(Box::pin(futures::io::sink()) as Outgoing, Box::pin(futures::io::empty()) as Incoming)
-            })
-        });
+    let session: Pin<Box<dyn std::future::Future<Output = Result<(), HostError>> + Send>> = match driver {
+        Driver::Acp => Box::pin(acp(shared, stdin, stdout)),
+        Driver::CodexAppServer => Box::pin(crate::codex_app::serve(shared, stdin, stdout)),
+        Driver::ClaudeStreamJson => Box::pin(crate::claude_stream::serve(shared, stdin, stdout)),
+    };
     // The agent may die without closing the connection cleanly; its exit
     // ends the session either way.
     let (result, exited) = tokio::select! {
-        result = session => (result.map_err(HostError::Protocol), None),
+        result = session => (result, None),
         status = child.wait() => match status {
             Ok(status) if status.success() => (Ok(()), Some(status)),
             Ok(status) => (Err(HostError::Exited(status)), Some(status)),
@@ -761,6 +786,27 @@ async fn run(
     let stderr = tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).text();
     let _ = told.send(Event::Milestone(Milestone::Ended { exited, stderr }));
     result
+}
+
+/// The session with an agent that speaks ACP.
+async fn acp(shared: Shared, stdin: tokio::process::ChildStdin, stdout: tokio::process::ChildStdout) -> Result<(), HostError> {
+    let mut transport: Option<ByteStreams<Outgoing, Incoming>> =
+        Some(ByteStreams::new(Box::pin(stdin.compat_write()), Box::pin(stdout.compat())));
+    let (v1, v2) = (shared.clone(), shared);
+    Client
+        .protocol_connector()
+        .with_v2(move || crate::v2::V2(v2.clone()))
+        .with_v1(move || crate::v1::V1(v1.clone()))
+        // Silt's v1 `initialize` says what its v2 one does, so an agent that
+        // answers with v1 goes on over the same connection; were it asked
+        // for another, nothing would answer it and the session would end.
+        .connect_to(move || {
+            transport.take().unwrap_or_else(|| {
+                ByteStreams::new(Box::pin(futures::io::sink()) as Outgoing, Box::pin(futures::io::empty()) as Incoming)
+            })
+        })
+        .await
+        .map_err(HostError::Protocol)
 }
 
 /// How long an agent whose connection ended has to exit by itself.
@@ -797,6 +843,7 @@ mod tests {
             memory: None,
             instructions: None,
             deny_read: Vec::new(),
+            driver: Driver::Acp,
         }
     }
 
