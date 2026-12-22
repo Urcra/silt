@@ -8,6 +8,8 @@ use crate::{COPY_BUTTON, FONTS, LANDING, MARK, NOUS, REPOSITORY, Rendered, SCRIP
 const PAGE_STYLE: &str = include_str!("landing/landing.css");
 /// Points the demo at the part of it a visitor picked, and tells it the page's theme.
 const PAGE_SCRIPT: &str = include_str!("landing/landing.js");
+/// Follows what an agent does across the sandbox's figure.
+const SANDBOX_SCRIPT: &str = include_str!("landing/sandbox.js");
 /// The layers under the hero.
 const STRATA: &str = include_str!("landing/strata.svg");
 
@@ -15,26 +17,29 @@ const STRATA: &str = include_str!("landing/strata.svg");
 enum Look {
     /// Its words beside a figure.
     Beside(&'static str),
+    /// Its words, and a figure under them as wide as the page.
+    Over(&'static str),
     /// Half the page, beside the half before or after it.
     Half,
 }
 
 /// The sections that don't run across the page, by their heading's anchor.
 const LOOKS: &[(&str, Look)] = &[
-    ("a-thread-goes-where-the-work-goes", Look::Beside(include_str!("landing/journey.html"))),
-    ("agents-work-without-your-keys", Look::Beside(include_str!("landing/sandbox.html"))),
-    ("your-data-stays-on-your-machines", Look::Half),
-    ("bring-your-team-on-your-server", Look::Half),
+    ("how-the-sandbox-works", Look::Over(include_str!("landing/sandbox.html"))),
+    ("no-telemetry-now-or-later", Look::Beside(include_str!("landing/network.html"))),
+    ("run-your-own-server-or-none", Look::Half),
     ("stay-in-the-terminal-if-you-like", Look::Half),
+    ("where-the-sandbox-stops", Look::Half),
     ("where-silt-is-today", Look::Half),
 ];
 
 /// The parts of the demo the page offers, by the names `web/demo/main.tsx` knows them by.
 const TOUR: &[(&str, &str)] = &[
-    ("waiting", "Answer an agent"),
-    ("review", "Merge a teammate’s fork"),
-    ("new", "Start a thread"),
+    ("sandbox", "Watch it hit the sandbox"),
     ("auto", "Overrule Auto’s refusal"),
+    ("offline", "Go offline"),
+    ("rules", "Set a workspace’s rules"),
+    ("new", "Start a thread"),
     ("usage", "Compare what agents cost"),
 ];
 
@@ -86,7 +91,7 @@ impl Landing {
              <meta property=\"og:title\" content=\"{title}\"><meta property=\"og:description\" content=\"{description}\">\
              <link rel=\"icon\" href=\"{ICON}\">\n{FONTS}<style>{NOUS}{STYLE}{PAGE_STYLE}</style></head>\n\
              <body class=\"landing\"><header class=\"topbar\"><div class=\"bar wrap\"><a class=\"brand\" href=\"index.html\">{MARK}silt</a>\
-             <nav aria-label=\"site\"><span>{try_it}<a href=\"#features\">Features</a><a href=\"self-hosting.html\">Self-hosting</a></span>\
+             <nav aria-label=\"site\"><span>{try_it}<a href=\"#how-the-sandbox-works\">Sandbox</a><a href=\"#no-telemetry-now-or-later\">Privacy</a><a href=\"self-hosting.html\">Self-hosting</a></span>\
              <a href=\"guide/index.html\">Docs</a></nav><span class=\"right\"><a href=\"{REPOSITORY}\">GitHub</a>\
              <a class=\"button\" href=\"#get\">Download</a></span></div></header>\n\
              <main><section class=\"hero\"><div class=\"wrap words\">{hero}<p class=\"facts\">Open source under AGPL-3.0. Linux, macOS and Windows, in alpha.</p></div>\
@@ -94,7 +99,7 @@ impl Landing {
              <footer><div class=\"wrap\"><a class=\"brand\" href=\"index.html\">{MARK}silt</a>\
              <nav aria-label=\"footer\"><a href=\"guide/index.html\">Guide</a><a href=\"self-hosting.html\">Self-hosting</a>\
              <a href=\"reference/cli.html\">CLI reference</a><a href=\"changelog.html\">Changelog</a><a href=\"architecture.html\">How it’s built</a>\
-             <a href=\"{REPOSITORY}\">GitHub</a></nav></div></footer>{SCRIPT}<script>{PAGE_SCRIPT}</script></body></html>\n",
+             <a href=\"{REPOSITORY}\">GitHub</a></nav></div></footer>{SCRIPT}<script>{PAGE_SCRIPT}{SANDBOX_SCRIPT}</script></body></html>\n",
             title = escape(&self.hero.title),
             description = escape(DESCRIPTION),
             hero = self.hero.body,
@@ -122,6 +127,9 @@ impl Landing {
                 Some(Look::Beside(figure)) => html.push_str(&format!(
                     "<section id=\"{id}\" class=\"band beside\"><div class=\"wrap\"><div class=\"words\">{body}</div>{figure}</div></section>\n"
                 )),
+                Some(Look::Over(figure)) => html.push_str(&format!(
+                    "<section id=\"{id}\" class=\"band over\"><div class=\"wrap\">{body}{figure}</div></section>\n"
+                )),
                 None => {
                     html.push_str(&format!("<section id=\"{id}\" class=\"band wide\"><div class=\"wrap\">{body}</div></section>\n"));
                 }
@@ -137,8 +145,8 @@ impl Landing {
 /// The app's own icon, in the page as the site ships no images.
 const ICON: &str = "data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%20512%20512%27%3E%20%20%3Crect%20width=%27512%27%20height=%27512%27%20rx=%2796%27%20fill=%27%231f2a37%27/%3E%20%20%3Cpath%20d=%27M96%20176c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%237dd3c0%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%20%20%3Cpath%20d=%27M96%20272c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%23a7e3d6%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%20%20%3Cpath%20d=%27M96%20368c64-48%20128%2048%20192%200s96-32%20128%200%27%20fill=%27none%27%20stroke=%27%23d6f2eb%27%20stroke-width=%2740%27%20stroke-linecap=%27round%27/%3E%3C/svg%3E";
 
-const DESCRIPTION: &str = "Silt is an open-source, self-hosted desktop app that runs Claude Code, Codex and other coding agents. \
-    Keep agents away from your credentials, keep every thread's whole history, and merge a fork back with its conversation.";
+const DESCRIPTION: &str = "Silt is an open-source desktop app that runs Claude Code, Codex and other coding agents in a sandbox \
+    without your credentials. No telemetry, no Silt service, and servers only if you run them.";
 
 fn try_it_section() -> String {
     let tour: String = TOUR

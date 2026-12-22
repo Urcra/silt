@@ -1,9 +1,18 @@
 import { beforeAll, expect, test, vi } from 'vitest'
-import type { CommentView, HistoryPage, LiveState, MrDetails, ThreadLink, ThreadSummary } from '../src/api.generated'
+import type {
+  AccessView,
+  ApprovalView,
+  CommentView,
+  HistoryPage,
+  LiveState,
+  MrDetails,
+  ThreadLink,
+  ThreadSummary,
+} from '../src/api.generated'
 import { parseFiles } from '../src/diffParse'
 import { install } from './daemon'
 import { diffOf, statsOf } from './diff'
-import { BUMP, MR, RETRY } from './world'
+import { BUMP, MR, RETRY, STAGING } from './world'
 
 const ask = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
   const response = await fetch(path, { method, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -84,6 +93,17 @@ test('Auto’s refusal waits for the person, and goes through once they allow it
   await ask('POST', `/api/threads/${BUMP}/agent/escalation`, { escalation: 1, allow: true, words: null })
   await vi.advanceTimersByTimeAsync(10_000)
   expect((await history(BUMP)).entries.at(-1)?.text).toContain('Pushed to')
+})
+
+test('the opening thread waits on a port, and goes on once it is approved', async () => {
+  const [asked] = await ask<ApprovalView[]>('GET', `/api/approvals?thread=${STAGING}`)
+  expect(asked.effects).toEqual([{ type: 'reach_port', port: 5432 }])
+  const { refused } = await ask<AccessView>('GET', `/api/threads/${STAGING}/access`)
+  expect(refused[0].why).toContain("isn't among the hosts")
+  await ask('POST', `/api/approvals/${asked.id}`, { approve: true, hash: asked.hash, grant: null })
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect((await history(STAGING)).entries.at(-1)?.text).toContain('That proves it')
+  expect(await ask('GET', '/api/approvals')).toEqual([])
 })
 
 test('approving the merge request brings its change into the thread it was made for', async () => {

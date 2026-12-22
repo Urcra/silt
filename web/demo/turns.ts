@@ -30,7 +30,7 @@ const asked = (call: string): PermissionAsked => ({
   unchecked: null,
 })
 
-const ENDS = `That was a whole turn, from a script: no model ran here. In Silt your own agent does this on your code, whichever you pick under the prompt box.\n\nTry **Fork** at the top, or approve mira's merge request under **Needs you**.`
+const ENDS = `That was a whole turn, from a script: no model ran here. In Silt your own agent does this on your code, whichever you pick under the prompt box.\n\nTry the shield under the prompt box to see what the agent may reach, or **Settings › Network** to go offline.`
 
 /** The rest of a turn once the person answered what it waited on. */
 export function afterPermission({ title, tool_call }: PermissionAsked, allowed: boolean): Step[] {
@@ -51,6 +51,54 @@ export function afterPermission({ title, tool_call }: PermissionAsked, allowed: 
     ),
   ]
 }
+
+/** The rest of the opening thread, once the person decided on the port its agent asked for. */
+export function afterPort(call: string, allowed: boolean): Step[] {
+  if (!allowed)
+    return [
+      step(s.answered(call, 'The person refused this.', 1), 300),
+      step(
+        s.said(
+          "Then I'll leave the test out. The log is clear enough: hold at most 4 connections, or move the backup. Nothing outside this checkout was touched.",
+        ),
+      ),
+    ]
+  const test = 'cargo test --test nightly_backup'
+  return [
+    step(
+      s.answered(call, "localhost:5432 is granted. End your turn now: you're restarted with it, and your session goes on.", 0),
+      300,
+    ),
+    step(s.wrote('g6', 'tests/nightly_backup.rs', BACKUP_TEST), 1200),
+    { file: 'tests/nightly_backup.rs', after: BACKUP_TEST, wait: 100 },
+    step(s.answered('g6', 'File created successfully at: tests/nightly_backup.rs'), 100),
+    step(s.ran('g7', test, 'Run the repro'), 500),
+    step(
+      s.answered(
+        'g7',
+        'test uploads_survive_the_backup ... FAILED\n    no connection left\n\ntest result: FAILED. 0 passed; 1 failed',
+        101,
+      ),
+      1800,
+    ),
+    step(
+      s.said(
+        'That proves it: with 5 connections the same 503 shows up here. The fix is to hold at most 4 connections during a backup.\n\nAll of this ran in the sandbox, with one port you opened. **Details** lists what the gateway refused.',
+      ),
+    ),
+  ]
+}
+
+const BACKUP_TEST = `use ferry::Pool;
+
+/// The nightly backup leaves the database 5 connections.
+#[tokio::test]
+async fn uploads_survive_the_backup() {
+    let pool = Pool::connect("postgres://localhost:5432/ferry_test").await.unwrap();
+    pool.limit_to(5).await.unwrap();
+    pool.upload_parts(16).await.expect("every part has its connection");
+}
+`
 
 /** What the agent does once the person said whether a call Auto refused may go through. */
 export function afterEscalation({ call }: EscalationAsked, allowed: boolean): Step[] {

@@ -1,4 +1,25 @@
-<div class="sandbox" role="group" aria-label="What an agent in the sandbox reaches"><p>On your machine, out of its reach</p>
-<ul class="away"><li>SSH and cloud keys</li><li>Forge tokens</li><li>Your other projects</li><li>VPN and production</li></ul>
-<div class="inside"><p>What the agent sees</p><ul><li>The thread’s checkout</li><li>Your compilers and tools, read-only</li><li>A placeholder where a credential goes</li></ul></div>
-<div class="gate"><p>Silt’s gateway</p><span>Lets through the hosts you allow, and adds the real credential to requests for the one it belongs to</span></div></div>
+<div class="sbx">
+<div class="cases" role="group" aria-label="What the agent does">
+<button type="button" data-case="model" aria-pressed="true">Calls its model</button>
+<button type="button" data-case="keys" aria-pressed="false">Looks for your keys</button>
+<button type="button" data-case="prod" aria-pressed="false">Tries production</button>
+<button type="button" data-case="crate" aria-pressed="false">Fetches a crate</button>
+<button type="button" data-case="port" aria-pressed="false">Needs your database</button>
+</div>
+<div class="map">
+<svg class="wire" aria-hidden="true"><path pathLength="1"/><circle r="7"/></svg>
+<div class="machine"><h3>Your machine</h3>
+<ul class="outside"><li data-at="keys">~/.ssh, ~/.aws</li><li>Keyring and sign-ins</li><li>Your other projects</li><li>Docker, ssh-agent</li><li data-at="port">localhost:5432</li></ul>
+<div class="box"><h3>The sandbox</h3>
+<p class="agent" data-at="agent"><b>The agent</b><code>ANTHROPIC_API_KEY=silt-placeholder</code></p>
+<ul><li>This thread’s checkout<i>read and write</i></li><li>Build caches<i>read and write</i></li><li>Compilers and system folders<i>read only</i></li><li>Git hooks and config<i>read only</i></li></ul></div></div>
+<div class="gateway" data-at="gate"><h3>Silt’s gateway</h3><p>Holds the real key</p><p>Knows the hosts you allow</p></div>
+<div class="world"><h3>The network</h3><ul><li data-at="model">api.anthropic.com</li><li data-at="crate">static.crates.io</li><li data-at="prod">db.prod.internal</li><li>Everything else</li></ul></div>
+</div>
+<div class="stories" aria-live="polite">
+<div data-story="model"><h3 class="yes">Goes through, with a key the agent never sees</h3><ol><li>The agent sends its request with <code>silt-placeholder</code> as the key.</li><li>The gateway sees a host you allow and swaps in your API key.</li><li>Anthropic gets an ordinary request. The key was never in the sandbox.</li></ol></div>
+<div data-story="keys"><h3 class="no">Nothing there to read</h3><ol><li>The agent runs <code>cat ~/.ssh/id_ed25519</code>.</li><li>The answer is <code>No such file or directory</code>. Your home folder was never put in.</li><li>A link that points to it leads nowhere either.</li></ol></div>
+<div data-story="prod"><h3 class="no">Refused at the gateway</h3><ol><li>The agent tries <code>db.prod.internal</code>, over the VPN you’re connected to.</li><li>The gateway refuses every address on your own networks, and any host outside the list you set.</li><li>The refusal shows in the thread, with the host and the time.</li></ol></div>
+<div data-story="crate"><h3 class="yes">Goes through, as you allowed it</h3><ol><li>The build asks for a crate from <code>static.crates.io</code>.</li><li>The host is on the workspace’s list, so the gateway lets it out.</li><li>No credential belongs to it, so none is added.</li></ol></div>
+<div data-story="port"><h3 class="ask">Waits for you</h3><ol><li>The agent asks for <code>localhost:5432</code> and says why.</li><li>A card in the thread shows exactly what it would reach.</li><li>Approve, and it restarts with that one port. Reject, and it works without.</li></ol></div>
+</div></div>

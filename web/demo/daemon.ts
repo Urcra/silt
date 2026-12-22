@@ -32,13 +32,14 @@ import type {
 import { DEFAULT_APPEARANCE } from '../src/theme'
 import { type Files, diffOf, statsOf } from './diff'
 import { SETTINGS } from './settings'
-import { type Step, afterEscalation, afterPermission, talkFor, turnFor } from './turns'
+import { type Step, afterEscalation, afterPermission, afterPort, talkFor, turnFor } from './turns'
 import { entry, prompted } from './script'
 import { ofOneThread, overview } from './usage'
 import * as world from './world'
 import type { Thread } from './world'
 
 const threads = world.threads()
+let approvals = [...world.APPROVALS]
 let merges = structuredClone(world.MRS)
 const seenInMr = new Set<string>()
 let appearance = DEFAULT_APPEARANCE
@@ -251,7 +252,7 @@ function opened(thread: Thread): ThreadOpened {
     queue: thread.queue,
     behind: { files: 0, looking: false },
     design: null,
-    approvals: [],
+    approvals: approvals.filter((asked) => asked.thread === thread.summary.id),
   }
 }
 
@@ -611,7 +612,16 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/cloud': none,
   'GET /api/cloud/calls': none,
   'GET /api/research': none,
-  'GET /api/approvals': none,
+  'GET /api/approvals': ({ query }) => approvals.filter((asked) => !query.get('thread') || asked.thread === query.get('thread')),
+  'POST /api/approvals/:': ({ ids, body }) => {
+    const asked = approvals.find((known) => String(known.id) === ids[0])
+    if (!asked) throw new Refused(404, 'nothing waits')
+    approvals = approvals.filter((known) => known !== asked)
+    const thread = threadAt(asked.thread)
+    void play(thread, afterPort('g5', body.approve === true))
+    tell({ event: 'approvals' })
+    return 'answered'
+  },
   'GET /api/mcp-proposals': none,
   'GET /api/mcp-servers': none,
   'GET /api/plugins': none,
@@ -662,7 +672,14 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/threads/:/behind': () => ({ files: 0, looking: false }),
   'GET /api/threads/:/handoff': () => NO_HANDOFF,
   'GET /api/threads/:/seen': () => ({ head: 'demo', files: [] }),
-  'GET /api/threads/:/access': () => ({ calls: [], grants: [], refused: [], devices: [], folders: [], handed: [] }),
+  'GET /api/threads/:/access': ofThread(({ summary }) => ({
+    calls: [],
+    grants: [],
+    refused: world.REFUSED[summary.id] ?? [],
+    devices: [],
+    folders: [],
+    handed: [],
+  })),
   'GET /api/threads/:/design-system': () => null,
   'GET /api/threads/:/diff': ofThread((thread, _, query) => diffOf(filesOf(thread, query), query.get('path'))),
   'GET /api/threads/:/diff/stats': ofThread((thread, _, query) => statsOf(filesOf(thread, query), query.get('filter') ?? '')),

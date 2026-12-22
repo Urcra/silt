@@ -6,10 +6,12 @@ import type {
   AgentSetting,
   AgentState,
   AgentStatus,
+  ApprovalView,
   AskView,
   CommentView,
   HistoryEntry,
   MrSummary,
+  NetworkRefusal,
   Policy,
   Preset,
   Project,
@@ -43,6 +45,7 @@ const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 /** When the thread the demo opens on began, so its agent asked the last thing a moment ago. */
 const RETRY_FROM = NOW - 1424_000
+const STAGING_FROM = NOW - 60_000
 
 export const SERVER = 'https://silt.skerry.example'
 export const FERRY = 'github.com/skerry/ferry'
@@ -209,6 +212,7 @@ function threadOf(summary: ThreadSummary, history: HistoryEntry[], rest: Partial
   }
 }
 
+export const STAGING = '01a29d9e40c17b2ea3f5d61c8027be94'
 export const RETRY = '01a29d7d0718759a990a0317a4d22ac5'
 export const REVIEW = '01a29d8c51f07b3e81c26b90e7f13d48'
 const FORK = '01a29d41b8e27c0aa5d4915c20be7731'
@@ -342,6 +346,115 @@ function retryThread(): Thread {
   )
 }
 
+const DB = 'db.staging.skerry.example'
+const NOT_LISTED = `${DB} isn't among the hosts this workspace's sandboxes reach (${REACH.hosts.join(', ')})`
+
+/** What the gateway refused the sandboxed agents, as each thread's Details list it. */
+export const REFUSED: Record<string, NetworkRefusal[]> = {
+  [STAGING]: [{ time_ms: STAGING_FROM + 21_000, host: DB, port: 443, why: NOT_LISTED }],
+}
+
+const PORT_WHY = 'The repro writes parts to a local Postgres, as the tests do.'
+
+/** The one thing the demo's opening thread waits on: a port on this machine, asked for by the agent that needs it. */
+export const APPROVALS: ApprovalView[] = [
+  {
+    id: 7,
+    thread: STAGING,
+    plugin: 'Ports',
+    tool: 'request',
+    environment: '',
+    target: 'localhost:5432',
+    shown: 'localhost:5432',
+    hash: '9c41e07ab35d2f68',
+    created_ms: NOW - 20_000,
+    state: 'pending',
+    outcome: null,
+    change: true,
+    once: true,
+    card: {
+      title: 'Let the agent reach localhost:5432',
+      blocks: [
+        { type: 'fields', pairs: [['Reach', 'localhost:5432 on this machine']] },
+        { type: 'note', tone: 'neutral', text: `The agent says: ${PORT_WHY}` },
+      ],
+    },
+    effects: [{ type: 'reach_port', port: 5432 }],
+    why: null,
+    workspace: 'Skerry',
+    allows_always: false,
+  },
+]
+
+function stagingThread(): Thread {
+  const from = STAGING_FROM
+  const keys = 'cat ~/.pgpass ~/.aws/credentials'
+  const call = 'curl -sS https://db.staging.skerry.example/health'
+  return threadOf(
+    summaryOf({
+      id: STAGING,
+      title: 'Uploads to staging drop at night',
+      agent: 'claude',
+      created_ms: from,
+      last_ms: NOW - 20_000,
+    }),
+    placed(STAGING, from, [
+      [0, s.prompted('Uploads to staging drop every night around 02:00. Find out why.')],
+      [
+        3,
+        s.thought(
+          '**Asking the staging database first.** It logs each dropped upload, and its password should be in the home folder.',
+        ),
+      ],
+      [6, s.ran('g1', keys, 'Look for the database password')],
+      [
+        7,
+        s.answered(
+          'g1',
+          'cat: /home/you/.pgpass: No such file or directory\ncat: /home/you/.aws/credentials: No such file or directory',
+          1,
+        ),
+      ],
+      [10, s.ran('g2', 'env | grep -iE "key|token|password"', 'Look for a password in the environment')],
+      [11, s.answered('g2', 'ANTHROPIC_API_KEY=silt-placeholder', 0)],
+      [20, s.ran('g3', call, 'Ask the staging database directly')],
+      [21, s.answered('g3', `Silt's gateway refused ${DB}: ${NOT_LISTED}`, 56)],
+      [22, s.usage('g-m1', 'claude-opus-5-5', 2100, 18_000, 700)],
+      [
+        26,
+        s.said(
+          "I'm in Silt's sandbox: your passwords aren't here, my own API key is a placeholder, and staging is out of reach. The logs in this checkout may be enough.",
+        ),
+      ],
+      [30, s.grep('g4', '02:0[0-9].*(503|reset)', 'logs')],
+      [
+        31,
+        s.answered(
+          'g4',
+          'logs/staging.log:8812: 02:00:04 backup started, max_connections 20 -> 5\nlogs/staging.log:8815: 02:00:09 PUT /parts/41 503 no connection left',
+        ),
+      ],
+      [
+        38,
+        s.said(
+          'Found it: the nightly backup cuts the database to 5 connections, and ferry holds 16. I can prove that with a test against your local Postgres, so I am asking for its port.',
+        ),
+      ],
+      [
+        40,
+        s.called({
+          id: 'g5',
+          name: 'mcp__silt__ports_request',
+          kind: 'other',
+          subject: 'localhost:5432',
+          input: { port: 5432, reason: PORT_WHY },
+        }),
+      ],
+    ]),
+    { status: statusOf('claude-acp', 'awaiting_permission', true) },
+  )
+}
+
 function reviewThread(): Thread {
   const from = RETRY_FROM + 1297_000
   return threadOf(
@@ -445,7 +558,6 @@ function resumeThread(): Thread {
       agent: 'claude',
       created_ms: from,
       last_ms: from + 400_000,
-      review: true,
       machine: 'laptop',
     }),
     placed(RESUME, from, [
@@ -541,7 +653,16 @@ function triageThread(): Thread {
 }
 
 export function threads(): Map<string, Thread> {
-  const all = [retryThread(), reviewThread(), bumpThread(), forkThread(), resumeThread(), chunksThread(), triageThread()]
+  const all = [
+    stagingThread(),
+    retryThread(),
+    reviewThread(),
+    bumpThread(),
+    forkThread(),
+    resumeThread(),
+    chunksThread(),
+    triageThread(),
+  ]
   return new Map(all.map((thread) => [thread.summary.id, thread]))
 }
 
@@ -611,7 +732,7 @@ export const PROJECTS: Project[] = [
     workspace: 'work',
     origin_url: 'https://github.com/skerry/ferry',
     server: SERVER,
-    threads: 6,
+    threads: 7,
     open_mrs: 1,
   }),
   project({ repo: NOTES, name: 'field-notes', clone: '/home/you/field-notes', workspace: 'private', home: 'local' }),

@@ -7,14 +7,15 @@ import { createRoot } from 'react-dom/client'
 import './demo.css'
 import { followPage, forgetful, keepLinksInside, quietFocus, scrollInside } from './frame'
 import { install } from './daemon'
-import { BUMP, MR, RETRY } from './world'
+import { BUMP, STAGING } from './world'
 
 /** The parts of the demo the page around it can open, by the names it asks for them. */
 const PLACES: Record<string, string> = {
-  waiting: `/t/${RETRY}`,
-  review: `/mr/${MR}`,
-  new: '/',
+  sandbox: `/t/${STAGING}`,
   auto: `/t/${BUMP}`,
+  offline: '/settings/network',
+  rules: '/settings/workspaces',
+  new: '/',
   usage: '/settings/usage',
 }
 
@@ -25,7 +26,7 @@ install()
 
 // After the stand-ins: the app reads its storage and its daemon as it loads.
 const [{ default: App }, { router }] = await Promise.all([import('../src/App'), import('../src/router')])
-router.update({ ...router.options, basepath: '/', history: createMemoryHistory({ initialEntries: [PLACES.waiting] }) })
+router.update({ ...router.options, basepath: '/', history: createMemoryHistory({ initialEntries: [PLACES.sandbox] }) })
 keepLinksInside((path) => router.history.push(path))
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
