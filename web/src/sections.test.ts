@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import type { ThreadSummary } from './api'
+import { projects, sidebarProjects } from './projects'
 import { byActivity, inListOrder, old, section, sections, unread } from './sections'
 
 function thread(id: string, overrides: Partial<ThreadSummary> = {}, mine: Partial<ThreadSummary['mine']> = {}): ThreadSummary {
@@ -114,4 +115,29 @@ test('threads busy in the last five minutes keep their place by title, and the r
   expect(ordered.map((one) => one.id)).toEqual(['a', 'b', 'working', 'older', 'old'])
   const later = [thread('b', { title: 'Beta', last_ms: now }), thread('a', { title: 'alpha', last_ms: now - minute })]
   expect(later.sort(inListOrder(now)).map((one) => one.id)).toEqual(['a', 'b'])
+})
+
+test('sidebar projects stay in display name order as agents reply, even with matching names', () => {
+  const names: Record<string, string> = { a: 'Tools', b: 'Tools', c: 'App' }
+  const rows = [thread('1', { repo: 'b' }), thread('2', { repo: 'c' }), thread('3', { repo: 'a' })]
+  const order = () => sidebarProjects(rows, 101, (repo) => names[repo]!).map(([repo]) => repo)
+  expect(order()).toEqual(['c', 'a', 'b'])
+  rows[0]!.last_ms += 1
+  expect(order()).toEqual(['c', 'a', 'b'])
+  expect(projects(rows)[0]?.[0]).toBe('b')
+})
+
+test('projects with recent activity or running agents lead quieter projects ordered by recency', () => {
+  const minute = 60_000
+  const now = 20 * minute
+  const rows = [
+    thread('1', { repo: 'Alpha', last_ms: now - 8 * minute }),
+    thread('2', { repo: 'Beta', last_ms: now - 5 * minute }),
+    thread('3', { repo: 'Delta', last_ms: now - minute }),
+    thread('4', { repo: 'Tools', last_ms: 0, agent_state: 'working' }),
+    thread('5', { repo: 'Tools', last_ms: now - 9 * minute, created_ms: minute }),
+  ]
+  const order = (time: number) => sidebarProjects(rows, time, (repo) => repo).map(([repo]) => repo)
+  expect(order(now)).toEqual(['Delta', 'Tools', 'Beta', 'Alpha'])
+  expect(order(now + 5 * minute)).toEqual(['Tools', 'Delta', 'Beta', 'Alpha'])
 })

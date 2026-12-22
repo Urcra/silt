@@ -25,7 +25,7 @@ import { type MachineMarked, backendOf, countsOf, machineName, useAllMachines, u
 import { useFold } from '../folds'
 import { useNow } from '../now'
 import { openPalette } from '../palette'
-import { projectName, projects } from '../projects'
+import { projectName, sidebarProjects } from '../projects'
 import { keys } from '../query'
 import { type Section, inListOrder, needsYou, old, section, sections, unread } from '../sections'
 import { hosted, serverName } from '../served'
@@ -1007,7 +1007,7 @@ export const Sidebar = memo(function Sidebar() {
   const chats = listed.filter((thread) => isChat(thread.repo))
   const inProjects = listed.filter((thread) => !isChat(thread.repo))
   const [showOlder, setShowOlder] = useFold('older-projects', false)
-  const byProject = projects(inProjects)
+  const byProject = sidebarProjects(inProjects, now, nameOf)
   const isOlder = ([, inRepo]: [string, ThreadSummary[]]) => inRepo.every((thread) => old(thread, now))
   const recentProjects = byProject.filter((project) => !isOlder(project))
   const olderProjects = byProject.filter(isOlder)

@@ -1,5 +1,6 @@
 import type { ThreadSummary } from './api'
 import { isChat } from './chats'
+import { busy } from './sections'
 
 /** Threads by project: the repositories they were recorded in, for now (ADR 0020). */
 export function projects(threads: ThreadSummary[]): [string, ThreadSummary[]][] {
@@ -13,6 +14,22 @@ export function projects(threads: ThreadSummary[]): [string, ThreadSummary[]][] 
   // The project last worked in first, as the person comes back to it; by name between equals.
   const latest = (inRepo: ThreadSummary[]) => Math.max(...inRepo.map((thread) => thread.last_ms))
   return [...byRepo.entries()].sort(([a, inA], [b, inB]) => latest(inB) - latest(inA) || a.localeCompare(b))
+}
+
+/** Keep busy projects in name order as agents reply. The rest retain their activity order. */
+export function sidebarProjects(threads: ThreadSummary[], now: number, nameOf: (repo: string) => string) {
+  const groups = projects(threads)
+  const active = new Map<string, string>()
+  for (const [repo, rows] of groups) {
+    if (rows.some((thread) => busy(thread, now))) active.set(repo, nameOf(repo))
+  }
+  return groups.sort(([a], [b]) => {
+    const left = active.get(a)
+    const right = active.get(b)
+    if (left === undefined) return right === undefined ? 0 : 1
+    if (right === undefined) return -1
+    return left.localeCompare(right, undefined, { sensitivity: 'base', numeric: true }) || a.localeCompare(b)
+  })
 }
 
 const FORGES: [string, string][] = [
