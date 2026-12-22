@@ -100,6 +100,9 @@ pub(super) struct Model {
     pub(super) default_effort: Option<String>,
     /// Its context window by default and the most it takes, in tokens.
     pub(super) context: Option<(u64, u64)>,
+    /// How much of its context window Codex says it uses, in percent: what
+    /// it reports as the window.
+    pub(super) usable: Option<u64>,
 }
 
 /// The models in a `model/list` answer.
@@ -127,6 +130,7 @@ pub(super) fn models_of(listed: &Value) -> Vec<Model> {
                     .collect(),
                 default_effort: text(model, "defaultReasoningEffort"),
                 context: None,
+                usable: None,
                 id,
             })
         })
@@ -145,6 +149,7 @@ pub(super) fn with_contexts(mut models: Vec<Model>, cache: &Value) -> Vec<Model>
         let window = info.get("context_window").and_then(Value::as_u64).filter(|window| *window > 0);
         let max = info.get("max_context_window").and_then(Value::as_u64);
         model.context = window.map(|window| (window, max.unwrap_or(window).max(window)));
+        model.usable = info.get("effective_context_window_percent").and_then(Value::as_u64).filter(|percent| *percent > 0);
     }
     models
 }
@@ -177,7 +182,7 @@ fn context_choices(default: u64, max: u64) -> Vec<Choice> {
 }
 
 /// A count of tokens, short: 272K, 1M, 1.5M.
-fn tokens(count: u64) -> String {
+pub(super) fn tokens(count: u64) -> String {
     if count >= 1_000_000 {
         let tenths = count / 100_000;
         if tenths.is_multiple_of(10) { format!("{}M", tenths / 10) } else { format!("{}.{}M", tenths / 10, tenths % 10) }
@@ -199,6 +204,14 @@ pub(super) struct Choices {
     context: Option<u64>,
     /// The context window the thread was started or resumed with.
     applied: Option<u64>,
+    /// Codex runs the thread on another window than the one chosen, as
+    /// after it compacted: it's applied again before the next turn.
+    stale: bool,
+    /// The window Codex last said it runs the thread on.
+    reported: Option<u64>,
+    /// The window Codex said that `stale` was last set for, so a window
+    /// that applying doesn't change is applied once, not before every turn.
+    acted_on: Option<u64>,
 }
 
 impl Choices {
@@ -220,6 +233,7 @@ impl Choices {
                 efforts: Vec::new(),
                 default_effort: None,
                 context: None,
+                usable: None,
             });
         }
         Self {
@@ -230,6 +244,9 @@ impl Choices {
             collaboration: collaborates.then(|| "default".to_owned()),
             context,
             applied: context,
+            stale: false,
+            reported: None,
+            acted_on: None,
         }
     }
 
@@ -243,6 +260,20 @@ impl Choices {
 
     pub(super) fn mode(&self) -> &str {
         self.mode
+    }
+
+    pub(super) fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The reasoning effort chosen, else the model's default.
+    pub(super) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref().or_else(|| self.current_model()?.default_effort.as_deref())
+    }
+
+    /// The collaboration mode, where Codex offers one.
+    pub(super) fn collaboration(&self) -> Option<&str> {
+        self.collaboration.as_deref()
     }
 
     /// The settings as they stand, in `codex-acp`'s ids.
@@ -345,7 +376,12 @@ impl Choices {
             COLLABORATION => self.collaboration = Some(value.to_owned()),
             CONTEXT => {
                 let default = self.current_model().and_then(|model| model.context).map(|(default, _)| default);
-                self.context = value.parse().ok().filter(|chosen| Some(*chosen) != default);
+                let chosen = value.parse().ok().filter(|chosen| Some(*chosen) != default);
+                // The window already chosen, which Codex doesn't run the thread on.
+                if chosen == self.context && self.reported.is_some_and(|reported| Some(reported) != self.expected()) {
+                    self.stale = true;
+                }
+                self.context = chosen;
             }
             _ => return Err(format!("Codex has no setting {id}")),
         }
@@ -360,11 +396,38 @@ impl Choices {
 
     /// Whether the thread runs on another context window than the one chosen.
     pub(super) fn context_changed(&self) -> bool {
-        self.context != self.applied
+        self.context != self.applied || self.stale
     }
 
     pub(super) fn context_applied(&mut self) {
         self.applied = self.context;
+        self.stale = false;
+    }
+
+    /// The window Codex should report for the window chosen: the part of
+    /// it the model uses.
+    fn expected(&self) -> Option<u64> {
+        let model = self.current_model()?;
+        let window = self.context.or(model.context.map(|(default, _)| default))?;
+        Some(window * model.usable? / 100)
+    }
+
+    /// Codex says it runs the thread on a window of `size`. Whether that
+    /// isn't the one chosen, and is applied again before the next turn: a
+    /// window chosen, once for each window Codex reports instead.
+    pub(super) fn reported(&mut self, size: u64) -> bool {
+        self.reported = Some(size);
+        let Some(expected) = self.expected() else { return false };
+        if size == expected {
+            self.acted_on = None;
+            return false;
+        }
+        if self.context.is_none() || self.context_changed() || self.acted_on == Some(size) {
+            return false;
+        }
+        self.acted_on = Some(size);
+        self.stale = true;
+        true
     }
 
     /// What a turn starts with, beside its input: the model, effort, mode
@@ -496,6 +559,32 @@ mod tests {
         // Choosing the default is choosing none.
         choices.set(CONTEXT, "500000").expect("offered");
         assert_eq!(choices.context(), None);
+    }
+
+    #[test]
+    fn a_window_codex_drops_is_applied_again_once() {
+        let mut choices = Choices::new(listed(), "gpt-6.3-astra", None, START_MODE, false, None);
+        choices.set(CONTEXT, "872000").expect("offered");
+        choices.context_applied();
+        assert!(!choices.reported(828_400), "95% of 872K, as chosen");
+        // Codex compacted, and went back to the model's default.
+        assert!(choices.reported(258_400));
+        assert!(choices.context_changed());
+        assert_eq!(choices.context(), Some(872_000));
+        choices.context_applied();
+        assert!(!choices.reported(258_400), "applied once for that window, not before every turn");
+        assert!(!choices.context_changed());
+        // Choosing it again applies it again.
+        choices.set(CONTEXT, "872000").expect("offered");
+        assert!(choices.context_changed());
+        choices.context_applied();
+        assert!(!choices.reported(828_400));
+        choices.set(CONTEXT, "872000").expect("offered");
+        assert!(!choices.context_changed(), "nothing to apply where Codex runs it");
+        // The model's default, chosen, isn't kept up by itself.
+        choices.set(CONTEXT, "272000").expect("offered");
+        choices.context_applied();
+        assert!(!choices.reported(475_000));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! starts comes out as the same events the ACP host gives.
 
 mod ask;
+mod commands;
 mod read;
 mod settings;
 
@@ -21,6 +22,7 @@ use crate::host::{Command, Event, HostError, Milestone, Shared, Start, StopReaso
 use crate::jsonl::Writer;
 use crate::prompt::{Accepts, Attachment};
 use ask::{AskEvent, Waiting};
+use commands::{Local, Run, Skill};
 use read::Reading;
 use settings::Choices;
 
@@ -31,6 +33,9 @@ const ACCEPTS: Accepts = Accepts { image: true, embedded: false };
 /// How long Silt waits for Codex to let go of a thread it resumes with a
 /// new config, in checks a tenth of a second apart.
 const UNLOADING: usize = 50;
+
+/// How long a command that may start a turn waits for Codex to start it.
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 type Incoming = mpsc::UnboundedReceiver<Result<Option<Value>, HostError>>;
 
@@ -162,6 +167,10 @@ struct Link<W> {
     /// Events held back while a steer is answered, so the steer is
     /// recorded before what the agent says after taking it.
     held: Option<Vec<Event>>,
+    /// The skills Codex has for the thread's folder.
+    skills: Vec<Skill>,
+    /// Codex said its skills changed; they're listed again.
+    skills_changed: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Link<W> {
@@ -207,6 +216,9 @@ impl<W: AsyncWrite + Unpin> Link<W> {
             return Ok(());
         };
         let params = message.get("params").cloned().unwrap_or_default();
+        if method == "skills/changed" {
+            self.skills_changed = true;
+        }
         let Some(rpc) = message.get("id").cloned() else {
             let events = self.reading.notification(&method, &params);
             self.tell(events);
@@ -235,6 +247,29 @@ impl<W: AsyncWrite + Unpin> Link<W> {
         }
     }
 
+    /// Reads what Codex says for at most `wait`, until a turn of the
+    /// thread starts after the `before`th.
+    async fn await_turn(&mut self, before: u64, wait: std::time::Duration) -> Result<(), HostError> {
+        let until = tokio::time::Instant::now() + wait;
+        while self.reading.turns() == before {
+            let Ok(message) = tokio::time::timeout_at(until, self.incoming.recv()).await else { break };
+            match message.transpose()?.flatten() {
+                Some(message) => self.read(message).await?,
+                None => return Err(HostError::Driver("the agent ended as a command started".to_owned())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists Codex's skills for the thread's folder, and the commands with them.
+    async fn list_skills(&mut self, cwd: &str) -> Result<(), HostError> {
+        self.skills_changed = false;
+        let listed = self.call("skills/list", json!({"cwds": [cwd]})).await?.unwrap_or_default();
+        self.skills = commands::skills_of(&listed);
+        self.tell([Event::Commands(commands::offered(&self.skills))]);
+        Ok(())
+    }
+
     async fn respond(&mut self, waiting: &Waiting, result: Value) -> Result<(), HostError> {
         self.writer.send(&json!({"id": waiting.rpc, "result": result})).await
     }
@@ -251,8 +286,18 @@ impl<W: AsyncWrite + Unpin> Link<W> {
 
 async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incoming: Incoming) -> Result<(), HostError> {
     let Shared { start, events, commands } = shared;
-    let mut link =
-        Link { writer, incoming, events, next: 0, reading: Reading::default(), waiting: HashMap::new(), asked: 0, held: None };
+    let mut link = Link {
+        writer,
+        incoming,
+        events,
+        next: 0,
+        reading: Reading::default(),
+        waiting: HashMap::new(),
+        asked: 0,
+        held: None,
+        skills: Vec::new(),
+        skills_changed: false,
+    };
     let refused = |refusal: Refusal| HostError::Driver(refusal.message());
     let client = json!({"name": crate::host::NAME, "title": "Silt", "version": env!("CARGO_PKG_VERSION")});
     let init = link
@@ -263,13 +308,14 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
     link.tell([Event::Milestone(Milestone::Initialized)]);
     let methods = sign_in_methods(&start.program);
     link.reading.sign_in.clone_from(&methods);
-    if let Ok(account) = link.call("account/read", json!({"refreshToken": false})).await?
-        && account.get("account").is_none_or(Value::is_null)
+    let account = link.call("account/read", json!({"refreshToken": false})).await?.unwrap_or_default();
+    if account.get("account").is_none_or(Value::is_null)
         && account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
     {
         link.tell([Event::SignIn(methods)]);
         return Ok(());
     }
+    let account = commands::account_said(&account);
     let Some(mut commands) = commands.lock().expect("lock").take() else {
         return Ok(());
     };
@@ -351,12 +397,16 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
         reports_work: true,
         steers: true,
     }]);
+    link.list_skills(&cwd).await?;
     loop {
         let command = tokio::select! {
             message = link.incoming.recv() => {
                 match message.transpose()?.flatten() {
                     Some(message) => link.read(message).await?,
                     None => return Ok(()),
+                }
+                if link.skills_changed && link.reading.turn().is_none() {
+                    link.list_skills(&cwd).await?;
                 }
                 continue;
             }
@@ -365,12 +415,81 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
         match command {
             None | Some(Command::Stop) => return Ok(()),
             Some(Command::Prompt { text, attachments }) => {
+                kept_window(&link, &mut choices);
                 if choices.context_changed() && link.reading.turn().is_none() && !link.reading.children_running() {
                     reopen(&mut link, &start, &opening, &mut choices).await?;
                 }
-                let mut params = json!({"threadId": thread, "input": input_of(&text, &attachments)});
-                params.as_object_mut().expect("an object").extend(choices.turn());
                 link.tell([Event::Milestone(Milestone::Prompted)]);
+                let input = match commands::run(&text, &link.skills) {
+                    Run::Prompt => input_of(&text, &attachments),
+                    Run::Text(words) => input_of(&words, &attachments),
+                    Run::Skill { text, name, path } => {
+                        let mut input = input_of(&text, &attachments);
+                        input.push(json!({"type": "skill", "name": name, "path": path}));
+                        input
+                    }
+                    Run::Turn { method, params } => {
+                        command_turn(&mut link, &thread, method, params).await?;
+                        continue;
+                    }
+                    Run::Goal { method, params } => {
+                        goal(&mut link, &thread, method, params).await?;
+                        continue;
+                    }
+                    Run::Local(local) => {
+                        let said = match local {
+                            Local::Say(said) => said,
+                            Local::Skills => commands::skills_said(&link.skills),
+                            Local::Status => {
+                                let modes = choices.modes();
+                                let mode =
+                                    modes.available.iter().find(|mode| mode.id == modes.current).map(|mode| mode.name.clone());
+                                commands::Status {
+                                    model: choices.model(),
+                                    effort: choices.effort(),
+                                    mode: mode.as_deref().unwrap_or(choices.mode()),
+                                    cwd: &cwd,
+                                    thread: &thread,
+                                    account: &account,
+                                    context: link.reading.context(),
+                                }
+                                .said()
+                            }
+                            Local::Plan => match choices.collaboration() {
+                                Some(current) => {
+                                    let next = if current == "plan" { "default" } else { "plan" };
+                                    set(&mut link, &mut choices, settings::COLLABORATION, next);
+                                    if next == "plan" { "Plan mode is on.".to_owned() } else { "Plan mode is off.".to_owned() }
+                                }
+                                None => "Codex has no plan mode here.".to_owned(),
+                            },
+                            Local::Mcp => {
+                                let listed = link
+                                    .call("mcpServerStatus/list", json!({"threadId": thread, "detail": "toolsAndAuthOnly"}))
+                                    .await?;
+                                match listed {
+                                    Ok(listed) => commands::servers_said(&listed),
+                                    Err(refusal) => format!("Codex didn't list its MCP servers: {}", refusal.message()),
+                                }
+                            }
+                            Local::Logout => match link.call("account/logout", json!({})).await? {
+                                Ok(_) => "Signed out of Codex. It asks for a sign-in on the next prompt.".to_owned(),
+                                Err(refusal) => format!("Codex didn't sign out: {}", refusal.message()),
+                            },
+                            Local::Rename(name) => {
+                                match link.call("thread/name/set", json!({"threadId": thread, "name": name})).await? {
+                                    Ok(_) => format!("Codex's thread is now named “{name}”."),
+                                    Err(refusal) => format!("Codex didn't rename its thread: {}", refusal.message()),
+                                }
+                            }
+                        };
+                        let events = link.reading.reply(said);
+                        link.tell(events);
+                        continue;
+                    }
+                };
+                let mut params = json!({"threadId": thread, "input": input});
+                params.as_object_mut().expect("an object").extend(choices.turn());
                 match link.call("turn/start", params).await? {
                     Ok(started) => {
                         let turn = started.pointer("/turn/id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -442,8 +561,82 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
     }
 }
 
+/// Notes the context window Codex last ran a turn of the thread on: one
+/// that isn't the one chosen is applied again before the next turn.
+fn kept_window<W: AsyncWrite + Unpin>(link: &Link<W>, choices: &mut Choices) {
+    if let Some(window) = link.reading.window()
+        && choices.reported(window)
+    {
+        tracing::info!(window, chosen = ?choices.context(), "Codex ran the thread on another context window than chosen; applying it again");
+    }
+}
+
+/// Runs a command that starts a turn of its own, such as `/compact`.
+async fn command_turn<W: AsyncWrite + Unpin>(
+    link: &mut Link<W>,
+    thread: &str,
+    method: &str,
+    mut params: Value,
+) -> Result<(), HostError> {
+    params["threadId"] = json!(thread);
+    let before = link.reading.turns();
+    let events = link.reading.working();
+    link.tell(events);
+    if method == "thread/compact/start" {
+        let events = [Event::Update(crate::host::Update::AgentText("Compacting the conversation.".to_owned()))];
+        link.tell(events);
+    }
+    match link.call(method, params).await? {
+        Ok(answer) => {
+            if let Some(turn) = answer.pointer("/turn/id").and_then(Value::as_str) {
+                let events = link.reading.prompted(turn);
+                link.tell(events);
+                return Ok(());
+            }
+            link.await_turn(before, TURN_WAIT).await?;
+            let events = link.reading.idle(StopReason::EndTurn);
+            link.tell(events);
+        }
+        Err(refusal) => {
+            link.tell([Event::Failed(Arc::new(HostError::Driver(refusal.message())))]);
+            let events = link.reading.idle(StopReason::Error);
+            link.tell(events);
+        }
+    }
+    Ok(())
+}
+
+/// Runs a goal command, and says the goal as it then stands. Codex works
+/// on a goal it was given or that goes on by itself.
+async fn goal<W: AsyncWrite + Unpin>(link: &mut Link<W>, thread: &str, method: &str, mut params: Value) -> Result<(), HostError> {
+    params["threadId"] = json!(thread);
+    let before = link.reading.turns();
+    let answer = match link.call(method, params).await? {
+        Ok(answer) => answer,
+        Err(refusal) => {
+            let events = link.reading.reply(format!("Codex didn't take the goal: {}", refusal.message()));
+            link.tell(events);
+            return Ok(());
+        }
+    };
+    let said = commands::goal_said(method, &answer);
+    if method != "thread/goal/set" || !commands::works_on(&answer) {
+        let events = link.reading.reply(said);
+        link.tell(events);
+        return Ok(());
+    }
+    let mut events = link.reading.working();
+    events.push(Event::Update(crate::host::Update::AgentText(format!("{said}\n\n"))));
+    link.tell(events);
+    link.await_turn(before, TURN_WAIT).await?;
+    let events = link.reading.idle(StopReason::EndTurn);
+    link.tell(events);
+    Ok(())
+}
+
 /// Picks `value` for the setting `id`, which Codex takes with the next turn.
 fn set<W: AsyncWrite + Unpin>(link: &mut Link<W>, choices: &mut Choices, id: &str, value: &str) {
+    kept_window(link, choices);
     let mode = choices.mode().to_owned();
     if let Err(why) = choices.set(id, value) {
         link.tell([Event::Refused(why)]);
@@ -508,6 +701,7 @@ async fn reopen<W: AsyncWrite + Unpin>(
         return Ok(());
     }
     let mut unloaded = false;
+    tracing::info!(window = ?choices.context(), "taking Codex's thread up again on the context window chosen");
     for _ in 0..UNLOADING {
         let loaded = link.call("thread/loaded/list", json!({})).await?.unwrap_or_default();
         let ids = loaded.get("data").and_then(Value::as_array);
@@ -521,7 +715,10 @@ async fn reopen<W: AsyncWrite + Unpin>(
     params["threadId"] = json!(thread);
     params["excludeTurns"] = json!(true);
     match link.call("thread/resume", params).await? {
-        Ok(_) if unloaded => choices.context_applied(),
+        Ok(_) if unloaded => {
+            choices.context_applied();
+            link.reading.reopened();
+        }
         Ok(_) => link.tell([Event::Refused(
             "Codex kept the thread's context window; it changes once nothing runs in the thread".to_owned(),
         )]),

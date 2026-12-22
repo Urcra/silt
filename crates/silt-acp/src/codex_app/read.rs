@@ -57,6 +57,14 @@ pub(super) struct Reading {
     spawning: HashMap<String, (Option<String>, Option<String>)>,
     /// What the turn took so far, by model.
     spent: Vec<(String, Counts)>,
+    /// The thread's context used and its size, as Codex last said.
+    context: Option<(u64, u64)>,
+    /// The context window a turn of the thread ran on, as Codex said once
+    /// it called its model: what a resume says first is the last one it
+    /// recorded, which may be another.
+    window: Option<u64>,
+    /// How many turns of the thread started.
+    turns: u64,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +124,51 @@ impl Reading {
         self.children.values().any(|child| !child.ended)
     }
 
+    /// The thread's context used and its size, as Codex last said.
+    pub(super) fn context(&self) -> Option<(u64, u64)> {
+        self.context
+    }
+
+    /// The context window the thread's turns run on, as a turn said.
+    pub(super) fn window(&self) -> Option<u64> {
+        self.window
+    }
+
+    /// The thread was opened again, on a window no turn has said yet.
+    pub(super) fn reopened(&mut self) {
+        self.window = None;
+    }
+
+    /// How many turns of the thread started.
+    pub(super) fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    /// A command Silt answers itself runs as a turn of its own, unless a
+    /// turn runs.
+    pub(super) fn reply(&mut self, said: String) -> Vec<Event> {
+        let mut events = self.started();
+        events.push(Event::Update(Update::AgentText(said)));
+        if self.turn.is_none() {
+            self.working = false;
+            events.push(Event::TurnEnded { reason: StopReason::EndTurn });
+        }
+        events
+    }
+
+    /// Codex took a command that may start a turn; it says it works now.
+    pub(super) fn working(&mut self) -> Vec<Event> {
+        self.started()
+    }
+
+    /// The command started no turn after all.
+    pub(super) fn idle(&mut self, reason: StopReason) -> Vec<Event> {
+        if self.turn.is_some() || !std::mem::replace(&mut self.working, false) {
+            return Vec::new();
+        }
+        vec![Event::TurnEnded { reason }]
+    }
+
     /// What Codex announced of the call `id`.
     pub(super) fn call_said(&self, id: &str) -> Option<CallSaid> {
         self.said.get(id).cloned()
@@ -153,6 +206,7 @@ impl Reading {
                 let turn = params.pointer("/turn/id").and_then(Value::as_str).unwrap_or_default().to_owned();
                 if thread == self.main {
                     self.turn = Some(turn);
+                    self.turns += 1;
                     return self.started();
                 }
                 self.child_started(&thread, &turn)
@@ -327,6 +381,10 @@ impl Reading {
                 let mut events = self.announce(&id, &title, "fetch", Some(input), Vec::new());
                 events.push(ended(&id, "completed", None, Vec::new()));
                 events
+            }
+            "exitedReviewMode" if completed => {
+                let review = text("review");
+                (!review.trim().is_empty()).then(|| Event::Update(Update::AgentText(review))).into_iter().collect()
             }
             "imageView" if completed => {
                 let path = text("path");
@@ -545,7 +603,13 @@ impl Reading {
         }
         let size = usage.get("modelContextWindow").and_then(Value::as_u64).filter(|size| *size > 0);
         match size {
-            Some(size) if own => vec![Event::Context { used: count("totalTokens"), size, speed: None }],
+            Some(size) if own => {
+                self.context = Some((count("totalTokens"), size));
+                if self.turn.is_some() && params.get("turnId").and_then(Value::as_str) == self.turn.as_deref() {
+                    self.window = Some(size);
+                }
+                vec![Event::Context { used: count("totalTokens"), size, speed: None }]
+            }
             _ => Vec::new(),
         }
     }
