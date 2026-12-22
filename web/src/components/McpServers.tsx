@@ -367,12 +367,13 @@ function ServerRow({ view }: { view: McpServerView }) {
         <Link
           to="/settings/plugins/mcp"
           search={{ name: server.name }}
-          className="font-medium text-fg-1 hover:text-accent-fg max-md:inline-flex max-md:min-h-11 max-md:items-center"
+          className="min-w-0 truncate font-medium text-accent-fg underline underline-offset-2 max-md:leading-11"
         >
           {server.name}
         </Link>
         <Tag tone={remote ? 'info' : 'neutral'}>{remote ? 'Remote' : 'Local'}</Tag>
         {!remote && !server.sandboxed && <Tag tone="warn">runs as you</Tag>}
+        {server.off_by_default && <Tag tone="info">Off by default</Tag>}
         <span className={cx(SUB, 'max-md:order-last max-md:basis-full')}>{said}</span>
         <span className="ml-auto flex items-center gap-2">
           {action && (
@@ -381,6 +382,15 @@ function ServerRow({ view }: { view: McpServerView }) {
             </Button>
           )}
           {toolCount !== undefined && <span className="font-mono text-2xs text-fg-2">{count(toolCount)}</span>}
+          <Link
+            to="/settings/plugins/mcp"
+            search={{ name: server.name }}
+            aria-label={`Settings for ${server.name}`}
+            className={buttonClass('secondary', 'sm')}
+          >
+            <Icon name="settings" className="h-4 w-4" />
+            Settings
+          </Link>
         </span>
       </span>
       <span className="truncate font-mono text-2xs text-fg-2">
@@ -388,7 +398,7 @@ function ServerRow({ view }: { view: McpServerView }) {
         {extra.length > 0 && <span className="max-md:hidden"> · {extra.join(' · ')}</span>}
       </span>
       <span className="flex flex-wrap items-center gap-2 text-sm text-fg-2">
-        <span className="max-md:hidden">On in</span>
+        <span className="max-md:hidden">Available in</span>
         <WorkspaceChips
           label={server.name}
           on={server.workspaces}
