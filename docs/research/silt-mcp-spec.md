@@ -27,6 +27,13 @@ redirects at the client. A stdio receiver needs a controlled launch
 path and an authenticated bridge if it crosses accounts. Service
 credentials belong outside agent environments, arguments and logs.
 
+Thread selection controls which servers a chat can use. Enabling a server
+in one thread must still respect workspace and organization policy. It
+does not opt the connector into caller disclosure. When a call waits
+for approval, recheck the original thread’s effective server selection
+before granting or forwarding it, along with the caller binding. A call
+queued before the owner disabled the server must fail while it is off.
+
 ## Wire contract
 
 Only an opted-in agent's tools/call carries the following proposed
@@ -91,6 +98,10 @@ Use an isolated daemon, a scripted ACP agent and a recording server.
   identity and refusal of delayed calls, including a late approval.
 - Restart the agent and daemon. Verify old credentials fail and the new
   public run ID matches the SDK.
+- Give two threads in one workspace opposite choices for the same server.
+  Only the enabled thread can call it. Disable it in that thread during
+  approval and confirm that the receiver gets no call. With disclosure
+  off, enabling it again allows ordinary calls without caller metadata.
 - Disable disclosure, change workspace, make a page call and probe the
   connector. Check each recorded request for private data.
 - Exercise missing service authentication and unsupported versions.
