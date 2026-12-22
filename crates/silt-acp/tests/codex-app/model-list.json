@@ -1,0 +1,114 @@
+{
+ "data": [
+  {
+   "id": "gpt-6.3-astra",
+   "model": "gpt-6.3-astra",
+   "displayName": "GPT-6.3-Astra",
+   "description": "Our most capable and intuitive model.",
+   "hidden": false,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "reasoningEffort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    },
+    {
+     "reasoningEffort": "persistent",
+     "description": "Keep working on long-running tasks"
+    }
+   ],
+   "defaultReasoningEffort": "medium",
+   "isDefault": true
+  },
+  {
+   "id": "gpt-6.2-astra",
+   "model": "gpt-6.2-astra",
+   "displayName": "GPT-6.2-Astra",
+   "description": "Previous generation model for complex coding and professional work.",
+   "hidden": false,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "reasoningEffort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "defaultReasoningEffort": "low",
+   "isDefault": false
+  },
+  {
+   "id": "gpt-6.2-sol",
+   "model": "gpt-6.2-sol",
+   "displayName": "GPT-6.2-Sol",
+   "description": "Fast, go-to model for coding and everyday work.",
+   "hidden": false,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "xhigh",
+     "description": "Extra high reasoning depth for complex problems"
+    },
+    {
+     "reasoningEffort": "max",
+     "description": "Maximum reasoning depth for the hardest problems"
+    },
+    {
+     "reasoningEffort": "ultra",
+     "description": "Maximum reasoning with automatic task delegation"
+    }
+   ],
+   "defaultReasoningEffort": "low",
+   "isDefault": false
+  }
+ ],
+ "nextCursor": null
+}
