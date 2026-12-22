@@ -1,0 +1,1 @@
+- Claude Code can be driven directly, through its own stream-json protocol instead of its ACP adapter, by starting the daemon with `SILT_DIRECT_AGENTS=claude`: Silt runs the `claude` you have installed (or the one `SILT_CLAUDE_BIN` names), with the same modes, settings, permissions, questions, steering, subagents and usage as before.
