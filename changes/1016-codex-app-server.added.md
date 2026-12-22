@@ -1,0 +1,1 @@
+- Codex can be driven directly through its own app-server instead of its ACP adapter, chosen with `SILT_DIRECT_AGENTS=codex` while it's being checked: its subagents' work shows inside the call that started each, and its context window can be chosen under Context in the model's settings, from the model's default up to the most it takes.
