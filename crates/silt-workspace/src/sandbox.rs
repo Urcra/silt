@@ -25,6 +25,10 @@ pub const ALWAYS_BLOCKED: [&str; 12] = [
     "ff00::/8",
 ];
 
+/// Tailscale's CGNAT IPv4 and ULA IPv6 ranges, expanded from the `tailscale`
+/// shorthand in workspace `--ranges`.
+pub const TAILSCALE_RANGES: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+
 /// How a path goes into the sandbox. Each is skipped when its path doesn't
 /// exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,9 +1154,20 @@ fn mask(bits: u8, prefix: u8) -> u128 {
     all & !(all >> prefix)
 }
 
+/// Expands an allowed range entry: either a CIDR/IP (`10.20.0.0/16`,
+/// `100.64.0.1`) or the `tailscale` shorthand (Tailscale's IPv4 and IPv6
+/// ranges).
+pub fn parse_range(text: &str) -> Option<Vec<Cidr>> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("tailscale") {
+        return Some(TAILSCALE_RANGES.iter().filter_map(|range| Cidr::parse(range)).collect());
+    }
+    Cidr::parse(trimmed).map(|cidr| vec![cidr])
+}
+
 /// The ranges in `blocked` less those in `allowed`, as the fewest ranges.
 pub fn subtract(blocked: &[String], allowed: &[String]) -> Vec<Cidr> {
-    let allowed: Vec<Cidr> = allowed.iter().filter_map(|range| Cidr::parse(range)).collect();
+    let allowed: Vec<Cidr> = allowed.iter().filter_map(|range| parse_range(range)).flatten().collect();
     let mut left = Vec::new();
     for range in blocked.iter().filter_map(|range| Cidr::parse(range)) {
         cut(range, &allowed, &mut left);
@@ -1197,5 +1212,38 @@ mod cidr_tests {
         assert_eq!(Cidr::parse("::1").unwrap().to_string(), "::1/128");
         assert!(Cidr::parse("::1/128").unwrap().contains(Cidr::parse("::1").unwrap()));
         assert_eq!(Cidr::parse("10.1.2.3").unwrap().to_string(), "10.1.2.3/32");
+    }
+
+    #[test]
+    fn tailscale_shorthand_opens_tailscale_ipv4_and_ipv6_only() {
+        let parsed: Vec<String> = parse_range("Tailscale").unwrap().into_iter().map(|cidr| cidr.to_string()).collect();
+        assert_eq!(parsed, TAILSCALE_RANGES);
+
+        let blocked: Vec<String> = ALWAYS_BLOCKED.iter().map(|range| (*range).to_owned()).collect();
+        let left = subtract(&blocked, &["tailscale".into()]);
+        let is_blocked = |address: &str| left.iter().any(|range| range.contains(Cidr::parse(address).unwrap()));
+        for open in ["100.64.0.1", "100.101.102.103", "fd7a:115c:a1e0::1", "fd7a:115c:a1e0:ab12::1"] {
+            assert!(!is_blocked(open), "{open} should be open");
+        }
+        for closed in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::1",
+            "fd00::1",
+            "fd7a:115c:a1e1::1",
+            "fe80::1",
+        ] {
+            assert!(is_blocked(closed), "{closed} should stay blocked");
+        }
+
+        // Opening a single Tailscale peer keeps Quad100 and other tailnet hosts blocked.
+        let single = subtract(&blocked, &["100.101.102.103".into()]);
+        let single_blocked = |address: &str| single.iter().any(|range| range.contains(Cidr::parse(address).unwrap()));
+        assert!(!single_blocked("100.101.102.103"));
+        assert!(single_blocked("100.100.100.100"));
+        assert!(single_blocked("100.101.102.104"));
     }
 }

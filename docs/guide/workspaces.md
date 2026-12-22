@@ -95,7 +95,7 @@ What it reaches beyond that is up to the workspace, and applies only with Silt's
 silt workspace policy Work --network full --ranges 10.20.0.0/16 --devices named --device-nodes /dev/ttyUSB0
 ```
 - `--network`: `none`; `gateway`, the HTTP(S) of tools through Silt only, to the hosts `--hosts` names (`*.github.com,registry.npmjs.org`), or any public one; `full` (the default), any public host but never this machine, its networks or cloud metadata; or `host`, this machine's own network, `127.0.0.1` and Silt's web UI included.
-- `--ranges`: address ranges full internet reaches past those always blocked, such as a VPN's.
+- `--ranges`: address ranges full internet reaches past those always blocked, such as a VPN's, a single host (`100.101.102.103`), or `tailscale` (expands to `100.64.0.0/10` and `fd7a:115c:a1e0::/48`).
 - `--devices`: `none`, `relayed`, `named` (the nodes `--device-nodes` lists) or `all_usb`. `relayed` is the one to start with: Silt opens each device `--device-nodes` lists on this machine and hands the sandbox a session of it, which outlives the agent's restarts and comes back when the thread is resumed here. A serial port, `/dev/ttyUSB0@115200`, shows up at its own path as a terminal; `adb:SERIAL` gives the sandbox's adb this machine's adb server, filtered so it sees and drives that one device only. The thread's Details, or `silt access show`, lists them, and releasing one ends its session.
 - `--ports`, `--paths` (`/path` read-only, `/path:rw` writable), `--gpu on`, `--docker on` and `--ssh-agent on` hand over more of this machine. Docker is root on this machine, and the SSH agent signs as you with every key it holds, anywhere.
 - `--nested off` keeps the agent's own sandbox from running inside Silt's.

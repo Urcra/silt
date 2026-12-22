@@ -639,12 +639,12 @@ export function ReachSettings({
               {extra(
                 'ranges',
                 'Address ranges',
-                'Past those always blocked, such as a VPN’s',
+                'Past those always blocked, such as a VPN’s or Tailscale’s',
                 Boolean(policy.ranges?.length),
                 (on) => onChange({ ranges: on ? ['10.0.0.0/8'] : [] }),
                 <ListInput
                   label="Address ranges"
-                  placeholder="10.20.0.0/16"
+                  placeholder="10.20.0.0/16, 100.64.0.1, tailscale"
                   value={policy.ranges ?? []}
                   onChange={(ranges) => onChange({ ranges })}
                 />,

@@ -1,0 +1,1 @@
+- **Tailscale sandbox ranges.** `silt workspace policy --ranges` and Settings › Workspaces accept `tailscale` as a shorthand for Tailscale's IPv4 (`100.64.0.0/10`) and IPv6 (`fd7a:115c:a1e0::/48`) ranges, alongside single Tailscale IPs (`100.x.y.z`), with documentation covering Tailscale networking and MagicDNS in Silt's sandbox.
