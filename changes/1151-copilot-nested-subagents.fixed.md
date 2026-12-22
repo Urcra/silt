@@ -1,0 +1,1 @@
+- A Copilot subagent's own subagents are recorded inside the call that started them, and so is the work of a subagent a message wakes after it ended, rather than as the main agent's work and words.
