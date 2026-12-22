@@ -38,6 +38,8 @@ import type {
   MemorySettings,
   MemoryView,
   ChatSettings,
+  SkillUse,
+  SkillView,
   CloudLaunch,
   DesignSystemView,
   DesignCatalog,
@@ -859,6 +861,14 @@ export const api = {
       ...options,
       ...(options.attachments ? { attachments: sentFiles(options.attachments) } : {}),
     }),
+  skills: (repo: string, source?: string) => {
+    const query = new URLSearchParams()
+    if (repo) query.set('repo', repo)
+    if (source) query.set('source', source)
+    return request<SkillView[]>('GET', `/api/skills?${query}`)
+  },
+  setSkill: (name: string, enabled: boolean) => request<string>('PUT', '/api/skills', { name, enabled }),
+  threadSkills: (id: string) => request<SkillUse[]>('GET', `${thread(id)}/skills`),
   chatSettings: () => request<ChatSettings>('GET', '/api/chats/settings'),
   setChatSettings: (settings: ChatSettings) => request<string>('PUT', '/api/chats/settings', settings),
   /** Makes a chat's folder a project of its own; answers with the project. */

@@ -741,7 +741,7 @@ impl Run<'_> {
         let mut handed = silt_daemon::handed::Copies::default();
         let home = silt_os::home_dir();
         let native = self.agent.native();
-        let skills = agent_conventions::discover_skills(self.checkout, home.as_deref());
+        let skills = silt_daemon::skills::enabled(&paths::data_dir(), self.checkout, home.as_deref(), None);
         let rules = agent_conventions::discover_rules(self.checkout, self.cwd, home.as_deref());
         let lookup = |name: &str| {
             held.env.iter().rev().find(|(key, _)| key == name).map(|(_, value)| value.clone()).or_else(|| env::var(name).ok())
@@ -863,7 +863,7 @@ impl Run<'_> {
                     token: &held.token,
                     read_only: silt_daemon::sandbox::program_paths(&launch.program, &env)
                         .into_iter()
-                        .chain([silt_agents::memory::everywhere_dir(&paths::data_dir())])
+                        .chain([silt_agents::memory::everywhere_dir(&paths::data_dir()), paths::data_dir().join("skills")])
                         .collect(),
                     gateway_credentials: None,
                     relayed,

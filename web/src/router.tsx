@@ -32,6 +32,8 @@ function newThreadSearch(search: Record<string, unknown>): NewThreadSearch {
 export interface SettingsSearch {
   /** Settings › Memory's place: a project's clone, or `everywhere` (ADR 0137). */
   memory?: string
+  /** Local project to include in Settings › Skills. */
+  repo?: string
   /** Settings › Plugins' tab, MCP servers when unset (ADR 0224). */
   kind?: 'extensions'
   /** An MCP server to add, by its name and its URL or command, opening Add a server with them. */
@@ -46,6 +48,7 @@ function settingsSearch(search: Record<string, unknown>): SettingsSearch {
   const text = (key: string) => (typeof search[key] === 'string' && search[key] ? { [key]: search[key] } : {})
   return {
     ...text('memory'),
+    ...text('repo'),
     ...(search.kind === 'extensions' ? { kind: 'extensions' as const } : {}),
     ...text('add'),
     ...text('target'),

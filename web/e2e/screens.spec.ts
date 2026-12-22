@@ -579,6 +579,25 @@ test('Settings › Storage (ADR 0155)', async ({ page }) => {
   })
 })
 
+test('Settings › Skills lists built-in skills and shows their instructions', async ({ page }) => {
+  await open(page, '/settings/skills')
+  const view = page.getByRole('button', { name: 'View artifact-canvas' })
+  await shoot(page, 'skills', async (shown) => {
+    await expect(view).toBeVisible()
+    if ((shown.viewportSize()?.width ?? 0) < 768) {
+      // The settings navigation comes before the catalog at phone width.
+      await shown.getByRole('heading', { name: 'Skills', exact: true }).evaluate((heading) => {
+        heading.scrollIntoView()
+        heading.closest('main')?.scrollBy(0, -80)
+      })
+    }
+  })
+  await view.click()
+  await shoot(page, 'skill-source', async (shown) => {
+    await expect(shown.getByRole('dialog', { name: 'artifact-canvas' })).toContainText('# Making a canvas')
+  })
+})
+
 test('projects', async ({ page }) => {
   await open(page, '/settings/projects')
   await shoot(page, 'projects', async (shown) => {

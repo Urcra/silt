@@ -107,6 +107,7 @@ impl Core {
         }
         let (thread, cut) = match event {
             Event::Request(Request::HistoryRead { thread, cut, .. }, _) => (thread, *cut),
+            Event::Request(Request::ThreadSkills { thread }, _) => (thread, false),
             Event::Request(Request::Turns { thread }, _) => (thread, true),
             _ => return None,
         };

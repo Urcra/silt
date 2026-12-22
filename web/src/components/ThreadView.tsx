@@ -44,7 +44,7 @@ import { ForkedNote, RevertedNote, UnrestorableNote } from './Unrestored'
 import { useNow } from '../now'
 import { useMedia } from '../media'
 import { MainScroll, useStickyTop } from '../scroll'
-import { hosted } from '../served'
+import { hosted, onLan } from '../served'
 import { useClearSentDraft, useLive, usePresence } from '../session'
 import { type Sending, addSending, arrived, dropSending, useSending } from '../sending'
 import { formatKeys, useActions } from '../shortcuts'
@@ -1856,6 +1856,47 @@ function ThreadUsageSection({ thread }: { thread: string }) {
   )
 }
 
+function ThreadSkills({ thread, repo }: { thread: string; repo?: string }) {
+  const skills = useQuery({ queryKey: keys.threadSkills(thread), queryFn: () => api.threadSkills(thread) })
+  return (
+    <InspectorSection
+      title="Skills"
+      aside={
+        !onLan() && (
+          <Link
+            to="/settings/$section"
+            params={{ section: 'skills' }}
+            search={{ repo }}
+            className="text-accent-fg hover:text-fg-1"
+          >
+            Manage skills
+          </Link>
+        )
+      }
+    >
+      {skills.isPending && <p className="text-xs text-fg-2">Checking thread history…</p>}
+      {skills.error && <p className="text-xs text-danger">{message(skills.error)}</p>}
+      {skills.data?.length === 0 && <p className="text-xs text-fg-2">No skill loads or file reads recorded.</p>}
+      {skills.data?.map(({ name, agent, loads, reads }) => (
+        <div key={JSON.stringify([name, agent])} className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+          <span className="min-w-0 wrap-anywhere">
+            <span className="font-mono">{name}</span>
+            {agent && <span className="text-fg-2"> · {agent}</span>}
+          </span>
+          <span className="text-fg-2">
+            {[loads ? `${loads} load${loads === 1 ? '' : 's'}` : '', reads ? `${reads} file read${reads === 1 ? '' : 's'}` : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        </div>
+      ))}
+      <p className="text-xs text-fg-3">
+        Only successful calls in this thread appear here. File reads show the folder containing SKILL.md.
+      </p>
+    </InspectorSection>
+  )
+}
+
 /** The Thread board's inspector: handoff, lineage, files, commits and comments on code. */
 function Details({
   thread,
@@ -1896,6 +1937,7 @@ function Details({
   return (
     <div className="flex flex-col gap-6 px-5 py-5">
       <ThreadUsageSection thread={thread} />
+      {!hosted() && <ThreadSkills thread={thread} repo={summary?.repo} />}
       <InspectorSection title="Handoff">
         <KeyValue
           rows={[

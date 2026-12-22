@@ -2892,6 +2892,10 @@ labels: Array<[string, string]>,
  */
 account: string | null, };
 
+export type SkillView = { name: string, description: string, scope: string, path: string, model_invocable: boolean, user_invocable: boolean, enabled: boolean, source: string | null, };
+
+export type SkillUse = { name: string, agent: string | null, loads: number, reads: number, };
+
 export type ChatSettings = { 
 /**
  * Where chats' folders go; `$SILT_HOME/chats` when unset.
