@@ -31,19 +31,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - name: Analyze pull request with groma
+        uses: CramBL/groma-action@f4d52064e1b6de54b5ff18ed49a69c710b4899dc # v1.0.1
         with:
-          # The same version as groma-publish.yml's: publish refuses an
-          # analysis of another schema.
-          tool: groma@0.5.0
-      - name: Analyze
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
-        run: groma analyze --output groma-analysis.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: groma-analysis
-          path: groma-analysis.json
-          retention-days: 1
+          command: analyze
+          # Keep in sync with groma-publish.yml: publish refuses an analysis
+          # of another schema.
+          version: "0.7.0"
