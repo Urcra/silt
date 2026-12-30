@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
-exn = "0.3.1"
+exn = "0.4.0"
 thiserror = "2.0.21"
 reqwest = { version = "0.13.5", features = ["form", "json"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
