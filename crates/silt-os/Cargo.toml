@@ -35,7 +35,7 @@ seccompiler = "0.5.0"
 x11rb = { version = "0.14.0", features = ["xtest", "xinput"] }
 # The virtual desktop's accessibility tree, over AT-SPI2 (ADR 0161).
 atspi = { version = "0.30.0", default-features = false, features = ["proxies"] }
-zbus = "5.19.0"
+zbus = "6.3.0"
 # The person's own desktop on Wayland (ADR 0161): xdg-desktop-portal's
 # RemoteDesktop and ScreenCast, input over EIS, and the keymap it sends.
 # libpipewire is loaded when it's needed, not linked, so `silt` runs where
